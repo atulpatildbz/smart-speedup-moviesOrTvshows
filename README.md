@@ -121,3 +121,11 @@ xychart-beta
 
 - **Bit-exact video**: Stream-copied directly from the source container (`hvc1` for HEVC MP4, `avc1` for H.264), preserving 10-bit depth, 4K resolution, HDR10 (`smpte2084`), film grain, and ~30–40% smaller files than lossy x264 re-encodes.
 - **Zero-drift A/V/subtitle sync**: Verified to **0.0 ms video / ±0.4 ms subtitle / 0–19 ms audio** error with zero cumulative drift across 1,320-chunk 2-hour movies and click-free MDCT-primed parallel AAC seams (`1.34×` noise floor on a 440 Hz sine wave).
+
+## Tests
+
+Self-contained regression tests generate synthetic clips (no external media needed) and verify audio seam continuity, millisecond A/V/subtitle sync, H.264/HEVC 10-bit B-frame thinning, UTF-8/overlapping subtitles, binary PGS parsing & MKV warping, `--hard_burn` pixel rendering, and multi-track selection:
+
+```sh
+uv run python -m unittest discover -s tests -v
+```
