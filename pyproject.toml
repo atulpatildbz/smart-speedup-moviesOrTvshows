@@ -25,3 +25,6 @@ packages = ["speedup_gui"]
 
 [tool.setuptools.package-data]
 speedup_gui = ["index.html"]
+
+[tool.setuptools.data-files]
+"share/smart-speedup" = ["fast_speedup.c"]

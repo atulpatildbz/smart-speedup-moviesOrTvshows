@@ -3,14 +3,20 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+build/
+*.egg-info/
 
 # Test inputs / outputs
 test.mkv
 *.log
 *_output.mp4
+*_output.mkv
 *_output_hq.mp4
 subs.srt
 subs_full.srt
+
+# Compiled native helper
+_fast_speedup
 
 # Benchmark scratch dirs
 bench_work/
