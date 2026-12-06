@@ -278,8 +278,8 @@
         <button onclick="pickSrt()">Choose…</button>
       </div>
       <div class="row">
-        <label>Burn in</label>
-        <div class="grow sub">Draw the subtitles onto the video</div>
+        <label>Subtitles</label>
+        <div class="grow sub">Include synced subtitles (soft subs in Lossless, burned in Hard-burn)</div>
         <label class="switch"><input type="checkbox" id="burn" checked><span></span></label>
       </div>
       <div class="note warn" id="pgsNote" style="display:none">
@@ -321,9 +321,9 @@
     <section class="card">
       <h2>Output</h2>
       <div class="seg" id="quality">
-        <button data-q="fast" class="on"><b>Fast</b><span>CRF 27 · ultrafast</span></button>
-        <button data-q="balanced"><b>Balanced</b><span>CRF 23 · veryfast</span></button>
-        <button data-q="high"><b>High</b><span>CRF 18 · ~8× slower</span></button>
+        <button data-q="lossless" class="on"><b>Lossless</b><span>Zero re-encode · ~100× faster</span></button>
+        <button data-q="hard_fast"><b>Hard-burn</b><span>Pixel-burned · HW encode</span></button>
+        <button data-q="hard_high"><b>Hard-burn HQ</b><span>Pixel-burned · near-source</span></button>
       </div>
       <div class="row" style="margin-top:14px">
         <label>Save to</label>
@@ -381,7 +381,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const api = () => window.pywebview.api;
-const S = { file: null, map: null, srt: null, quality: 'fast', pstart: 0, logCount: 0, mapToken: 0 };
+const S = { file: null, map: null, srt: null, quality: 'lossless', pstart: 0, logCount: 0, mapToken: 0 };
 
 function fmt(secs) {
   secs = Math.max(0, Math.round(secs));
@@ -621,24 +621,32 @@ async function poll(o) {
   }
   if (!st.done) { setTimeout(() => poll(o), 300); return; }
   finish();
-  const d = st.done, took = fmt(st.elapsed);
+  const d = st.done, took = st.elapsed < 10 ? `${st.elapsed.toFixed(1)}s` : fmt(st.elapsed);
   if (d.cancelled) toast('Cancelled.', 'bad');
   else if (!d.ok) { toast('Something went wrong. Check the log below.', 'bad'); $('details').open = true; }
-  else if (d.preview) openPlayer(d.url, `Preview · ${fmt(o.start)}–${fmt(o.start + o.length)} at ${o.ds}× / ${o.ss}× · rendered in ${took}`);
+  else if (d.preview) openPlayer(d.url, d.vtt, `Preview · ${fmt(o.start)}–${fmt(o.start + o.length)} at ${o.ds}× / ${o.ss}× · rendered in ${took}`);
   else toast(`Done in ${took}. Saved ${d.out.split('/').pop()}`, 'ok', 'Show in Finder', () => api().reveal(d.out));
 }
 function finish() {
   $('bar').classList.remove('running');
   $('settings').classList.remove('disabled');
 }
-function openPlayer(url, info) {
+function openPlayer(url, vtt, info) {
   $('playerInfo').textContent = info;
-  $('video').src = url;
+  const v = $('video');
+  v.innerHTML = '';
+  v.src = url;
+  if (vtt) {
+    const tr = document.createElement('track');
+    tr.kind = 'subtitles'; tr.label = 'Subtitles'; tr.srclang = 'en'; tr.src = vtt; tr.default = true;
+    v.appendChild(tr);
+  }
   $('player').classList.add('show');
-  $('video').play().catch(() => {});
+  v.play().catch(() => {});
 }
 function closePlayer() {
-  $('video').pause(); $('video').removeAttribute('src'); $('video').load();
+  const v = $('video');
+  v.pause(); v.innerHTML = ''; v.removeAttribute('src'); v.load();
   $('player').classList.remove('show');
 }
 async function pickOutput() {

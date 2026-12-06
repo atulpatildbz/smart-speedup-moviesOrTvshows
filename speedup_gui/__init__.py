@@ -28,9 +28,12 @@ import splitspeedconcatV2 as core
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUALITY = {
+    'lossless': [],
+    'hard_fast': ['--hard_burn'],
+    'hard_high': ['--hard_burn', '--high_quality'],
     'fast': [],
-    'balanced': ['--crf', '23', '--preset', 'veryfast'],
-    'high': ['--high_quality'],
+    'balanced': ['--hard_burn'],
+    'high': ['--hard_burn', '--high_quality'],
 }
 VIDEO_TYPES = ('Video files (*.mkv;*.mp4;*.m4v;*.mov;*.avi;*.webm)', 'All files (*.*)')
 
@@ -60,6 +63,8 @@ class Api:
         self._proc = None
         self._job = {}
         self._runs = 0
+        self._sub_cache = {}
+        self._preview_vtt = ''
 
     # ── files ───────────────────────────────────────────────────────────
 
@@ -79,8 +84,9 @@ class Api:
             save_filename=os.path.basename(current))
         if isinstance(path, (list, tuple)):
             path = path[0] if path else None
-        if path and not path.lower().endswith('.mp4'):
-            path += '.mp4'
+        if path and not path.lower().endswith(('.mp4', '.mkv')):
+            ext = '.mkv' if current.lower().endswith('.mkv') else '.mp4'
+            path += ext
         return path
 
     def load(self, path):
@@ -117,6 +123,8 @@ class Api:
             return next((i for i, s in enumerate(lst) if s.get('disposition', {}).get('default') and ok(s)),
                         next((i for i, s in enumerate(lst) if ok(s)), -1))
 
+        subs_def = default(subs, lambda s: not s.get('disposition', {}).get('forced'))
+        def_is_pgs = 0 <= subs_def < len(subs) and subs[subs_def].get('codec_name') == 'hdmv_pgs_subtitle'
         return {
             'path': path,
             'name': os.path.basename(path),
@@ -129,8 +137,8 @@ class Api:
             'audio_default': max(default(audio), 0),
             # Forced tracks only cover foreign-language lines, so they'd
             # treat most dialogue as silence.
-            'subs_default': default(subs, lambda s: not s.get('disposition', {}).get('forced')),
-            'output': os.path.splitext(path)[0] + ' (Sped).mp4',
+            'subs_default': subs_def,
+            'output': os.path.splitext(path)[0] + (' (Sped).mkv' if def_is_pgs else ' (Sped).mp4'),
         }
 
     def analyze(self, path, track, srt):
@@ -138,6 +146,13 @@ class Api:
         work = tempfile.mkdtemp(dir=self._workdir)
         try:
             chunks, duration, is_pgs, _ = core.speed_map(path, work, srt or None, track)
+            # Cache extracted text SRT so Preview / Speed up don't re-scan the MKV
+            if not srt and not is_pgs:
+                extracted = os.path.join(work, 'subs.srt')
+                if os.path.exists(extracted):
+                    cached = os.path.join(self._workdir, 'cached_sub_%d.srt' % len(self._sub_cache))
+                    shutil.copy2(extracted, cached)
+                    self._sub_cache[(path, track)] = cached
         except subprocess.CalledProcessError:
             raise ValueError("Couldn't read that subtitle track.")
         finally:
@@ -162,14 +177,24 @@ class Api:
 
     def run(self, o):
         args = ['-i', o['path'], '-ds', str(o['ds']), '-ss', str(o['ss']), '--audio_track', str(o['audio'])]
-        args += ['-s', o['srt']] if o['srt'] else ['-emkv', '--subtitle_track', str(o['sub'])]
+        cached_srt = None if o['srt'] else self._sub_cache.get((o['path'], o['sub']))
+        if o['srt']:
+            args += ['-s', o['srt']]
+        elif cached_srt and os.path.exists(cached_srt):
+            args += ['-s', cached_srt]
+        else:
+            args += ['-emkv', '--subtitle_track', str(o['sub'])]
         if o['burn']:
             args.append('-b')
-        args += QUALITY[o['quality']]
+        args += QUALITY.get(o['quality'], [])
+        self._preview_vtt = ''
         if o['preview']:
             self._runs += 1
             out = os.path.join(self._workdir, 'preview%d.mp4' % self._runs)
             args += ['--start', str(o['start']), '--duration', str(o['length'])]
+            if o['burn'] and '--hard_burn' not in QUALITY.get(o['quality'], []):
+                self._preview_vtt = os.path.join(self._workdir, 'preview%d.vtt' % self._runs)
+                args += ['--write_vtt', self._preview_vtt]
         else:
             out = o['output']
             os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
@@ -218,9 +243,11 @@ class Api:
         code = proc.poll() if proc else -1
         if code is not None:
             self._proc = None
+            has_vtt = bool(self._preview_vtt and os.path.exists(self._preview_vtt))
             state['done'] = {
                 'ok': code == 0, 'cancelled': job['cancelled'], 'preview': job['preview'], 'out': job['out'],
                 'url': '/preview.mp4?v=%d' % self._runs if job['preview'] and code == 0 else None,
+                'vtt': '/preview.vtt?v=%d' % self._runs if job['preview'] and code == 0 and has_vtt else None,
             }
         return state
 
@@ -241,6 +268,7 @@ def serve(api):
                 '/': (os.path.join(HERE, 'index.html'), 'text/html; charset=utf-8'),
                 '/thumb.jpg': (getattr(api, '_thumb', ''), 'image/jpeg'),
                 '/preview.mp4': (api._job.get('out', '') if api._job.get('preview') else '', 'video/mp4'),
+                '/preview.vtt': (getattr(api, '_preview_vtt', '') if api._job.get('preview') else '', 'text/vtt; charset=utf-8'),
             }.get(name, ('', ''))
             if not path or not os.path.exists(path):
                 return self.send_error(404)
