@@ -397,6 +397,37 @@ self.onmessage = async e => {
       return;
     }
 
+    if (msg.type === 'detect_speech') {
+      inFile = msg.file;
+      inPos = 0;
+      activePhase = 'extract';
+      jobStartTime = performance.now();
+      const ptr = mod.ccall(
+        'wasm_detect_speech',
+        'number',
+        ['string', 'number', 'number', 'number', 'number'],
+        [
+          inFile.name || 'input.mkv',
+          msg.audioTrack || 0,
+          msg.minSilence ?? 0.90,
+          msg.padStart ?? 0.22,
+          msg.padEnd ?? 0.28,
+        ]
+      );
+      if (!ptr) {
+        throw new Error("Couldn't analyze audio for speech/silence detection.");
+      }
+      const jsonStr = mod.UTF8ToString(ptr);
+      mod._wasm_free(ptr);
+      const parsed = JSON.parse(jsonStr);
+      self.postMessage({
+        type: 'speech_detected',
+        id: msg.id,
+        chunks: parsed.chunks,
+      });
+      return;
+    }
+
     if (msg.type === 'speedup') {
       inFile = msg.file;
       inPos = 0;

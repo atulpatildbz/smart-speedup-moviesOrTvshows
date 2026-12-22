@@ -258,6 +258,14 @@
     <div class="sub">MKV, MP4, MOV… &nbsp;or&nbsp; <span style="color:var(--accent);font-weight:500">choose a file</span></div>
   </section>
 
+  <section class="card" id="urlCard">
+    <div class="row">
+      <label>YouTube URL</label>
+      <div class="grow"><input type="text" id="urlInput" placeholder="https://www.youtube.com/watch?v=…" onkeydown="if(event.key==='Enter')fetchUrl()"></div>
+      <button id="urlBtn" onclick="fetchUrl()">Download</button>
+    </div>
+  </section>
+
   <section class="card" id="file">
     <img id="thumb" alt="">
     <div class="grow">
@@ -272,16 +280,27 @@
       <h2>Tracks</h2>
       <div class="row"><label>Audio</label><div class="grow"><select id="audio"></select></div></div>
       <div class="row"><label>Subtitles</label><div class="grow"><select id="subs"></select></div></div>
+      <div class="row" id="vocalRow" style="display:none">
+        <label>Vocals</label>
+        <div class="grow">
+          <select id="vocalExtract">
+            <option value="auto" selected>Auto (extract vocals if music/SFX detected)</option>
+            <option value="always">Always extract vocals (best for heavy music/SFX)</option>
+            <option value="never">Direct neural VAD (fastest, clean speech)</option>
+          </select>
+        </div>
+      </div>
       <div class="row" id="srtRow" style="display:none">
         <label></label>
         <div class="grow path" id="srtPath"><small style="margin:0">No file chosen</small></div>
         <button onclick="pickSrt()">Choose…</button>
       </div>
-      <div class="row">
+      <div class="row" id="burnRow">
         <label>Subtitles</label>
         <div class="grow sub">Include synced subtitles (soft subs in Lossless, burned in Hard-burn)</div>
         <label class="switch"><input type="checkbox" id="burn" checked><span></span></label>
       </div>
+      <div class="note" id="speechNote" style="display:none"></div>
       <div class="note warn" id="pgsNote" style="display:none">
         This is an image-based (PGS) track, so every cue counts as dialogue, including [MUSIC]-style captions.
       </div>
@@ -411,6 +430,22 @@ function err(e) { toast(e && e.message ? e.message : String(e), 'bad'); }
 async function pickVideo() {
   try { const f = await api().pick_video(); if (f) show(f); } catch (e) { err(e); }
 }
+async function fetchUrl() {
+  const url = $('urlInput').value.trim();
+  if (!url) return;
+  $('urlBtn').disabled = true;
+  $('urlBtn').textContent = 'Downloading…';
+  $('toast').className = '';
+  try {
+    const f = await api().fetch_url(url);
+    if (f) show(f);
+  } catch (e) {
+    err(e);
+  } finally {
+    $('urlBtn').disabled = false;
+    $('urlBtn').textContent = 'Download';
+  }
+}
 async function loadPath(path) {
   try { show(await api().load(path)); } catch (e) { err(e); }
 }
@@ -425,8 +460,9 @@ function show(f) {
   $('audio').innerHTML = f.audio.map((a, i) => `<option value="${i}">${esc(a)}</option>`).join('');
   $('audio').value = f.audio_default;
   $('subs').innerHTML = f.subs.map((s, i) => `<option value="${i}">${esc(s)}</option>`).join('')
+    + `<option value="auto">Auto-detect speech (no subtitles)</option>`
     + `<option value="ext">External .srt file…</option>`;
-  $('subs').value = f.subs_default >= 0 ? f.subs_default : 'ext';
+  $('subs').value = f.subs_default >= 0 ? f.subs_default : 'auto';
   setPath($('outPath'), f.output);
   $('tlEnd').textContent = fmt(f.duration);
   $('estOld').textContent = fmt(f.duration);
@@ -445,8 +481,13 @@ function esc(s) { const d = document.createElement('div'); d.textContent = s; re
 /* ── subtitles → speed map ────────────────────────────────────────── */
 
 function subsChanged() {
-  const ext = $('subs').value === 'ext';
+  const val = $('subs').value;
+  const ext = val === 'ext';
+  const auto = val === 'auto';
   $('srtRow').style.display = ext ? '' : 'none';
+  $('vocalRow').style.display = auto ? '' : 'none';
+  $('burnRow').style.display = auto ? 'none' : '';
+  $('speechNote').style.display = 'none';
   if (ext && !S.srt) { pickSrt(); return; }
   analyze();
 }
@@ -456,17 +497,32 @@ async function pickSrt() {
   analyze();
 }
 async function analyze() {
-  const token = ++S.mapToken, ext = $('subs').value === 'ext';
+  const token = ++S.mapToken, val = $('subs').value, ext = val === 'ext', auto = val === 'auto';
   S.map = null; S.analyzing = !(ext && !S.srt); updateButtons(); drawTimeline(); estimate();
   if (ext && !S.srt) { $('tlInfo').textContent = 'Choose an .srt file'; return; }
-  $('tlInfo').textContent = 'Reading subtitles…';
+  $('tlInfo').textContent = auto ? 'Detecting speech & silences…' : 'Reading subtitles…';
   try {
-    const map = await api().analyze(S.file.path, ext ? 0 : Number($('subs').value), ext ? S.srt : null);
+    const map = await api().analyze(
+      S.file.path,
+      (ext || auto) ? 0 : Number(val),
+      ext ? S.srt : null,
+      auto ? 'auto' : 'sub',
+      Number($('audio').value),
+      $('vocalExtract').value
+    );
     if (token !== S.mapToken) return;
     S.analyzing = false;
     S.map = map;
     autoPreview();
     $('pgsNote').style.display = map.pgs ? '' : 'none';
+    if (auto) {
+      $('speechNote').style.display = '';
+      $('speechNote').textContent = map.used_vocals
+        ? 'Extracted vocals to ignore background music/SFX, then detected speech with neural VAD.'
+        : 'Detected speech directly with neural VAD (clean audio, no background music/SFX detected).';
+    } else {
+      $('speechNote').style.display = 'none';
+    }
     const pct = Math.round(100 * map.dialog_secs / (map.dialog_secs + map.silence_secs));
     $('tlInfo').textContent = `${pct}% dialogue`;
   } catch (e) {
@@ -576,11 +632,12 @@ function updateButtons() {
 }
 let pendingRun = null;
 async function run(preview) {
-  const ext = $('subs').value === 'ext';
+  const val = $('subs').value, ext = val === 'ext', auto = val === 'auto';
   const o = {
     path: S.file.path, audio: Number($('audio').value),
-    sub: ext ? 0 : Number($('subs').value), srt: ext ? S.srt : null,
-    burn: $('burn').checked, ds: Number($('ds').value), ss: Number($('ss').value),
+    sub: (ext || auto) ? 0 : Number(val), srt: ext ? S.srt : null,
+    auto_speech: auto, vocal_extract: $('vocalExtract').value,
+    burn: !auto && $('burn').checked, ds: Number($('ds').value), ss: Number($('ss').value),
     quality: S.quality, output: S.file.output, fps: S.file.fps,
     preview, start: S.pstart, length: Number($('plen').value),
   };
@@ -658,6 +715,8 @@ async function pickOutput() {
 
 $('ds').oninput = $('ss').oninput = sliders;
 $('subs').onchange = () => { if ($('subs').value === 'ext') S.srt = null; subsChanged(); };
+$('audio').onchange = () => { if ($('subs').value === 'auto') analyze(); };
+$('vocalExtract').onchange = () => { if ($('subs').value === 'auto') analyze(); };
 $('plen').onchange = () => { autoPreview(); clampPreview(); drawTimeline(); };
 $('pstart').onchange = () => {
   const t = parseTime($('pstart').value);

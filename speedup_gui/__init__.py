@@ -59,6 +59,7 @@ class Api:
         self._job = {}
         self._runs = 0
         self._sub_cache = {}
+        self._speech_cache = {}
         self._preview_vtt = ''
 
     # ── files ───────────────────────────────────────────────────────────
@@ -67,6 +68,23 @@ class Api:
         import webview
         paths = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=VIDEO_TYPES)
         return self.load(paths[0]) if paths else None
+
+    def fetch_url(self, url):
+        import yt_downloader
+        url = (url or '').strip()
+        if not yt_downloader.is_url(url):
+            raise ValueError('Please enter a valid http(s) video URL.')
+        dl_dir = os.path.join(self._workdir, 'yt_%d' % (self._runs + 1))
+        dl = yt_downloader.download_url(url, dl_dir)
+        info = self.load(dl['video_path'])
+        # Default output to user's Downloads (or home) instead of temp workdir
+        out_dir = os.path.expanduser('~/Downloads')
+        if not os.path.isdir(out_dir):
+            out_dir = os.path.expanduser('~')
+        stem = os.path.splitext(os.path.basename(dl['video_path']))[0]
+        ext = '.mkv' if info['output'].lower().endswith('.mkv') else '.mp4'
+        info['output'] = os.path.join(out_dir, stem + ' (Sped)' + ext)
+        return info
 
     def pick_srt(self, near):
         import webview
@@ -139,11 +157,31 @@ class Api:
             'output': os.path.splitext(path)[0] + (' (Sped).mkv' if def_is_pgs else ' (Sped).mp4'),
         }
 
-    def analyze(self, path, track, srt):
+    def analyze(self, path, track, srt, mode='sub', audio_track=0, vocal_extract='auto'):
         """Dialogue/silence map for the timeline and the length estimate."""
         import splitspeedconcatV2 as core
         work = tempfile.mkdtemp(dir=self._workdir)
         try:
+            if mode == 'auto':
+                cache_key = (path, int(audio_track), vocal_extract)
+                if cache_key in self._speech_cache:
+                    chunks, used_vocals = self._speech_cache[cache_key]
+                else:
+                    duration, _, _, _ = core.probe_media(path)
+                    import speech_detect
+                    chunks, meta = speech_detect.detect_speech_chunks(
+                        path, duration, audio_track=int(audio_track), vocal_extract=vocal_extract
+                    )
+                    used_vocals = meta['used_vocals']
+                    self._speech_cache[cache_key] = (chunks, used_vocals)
+                return {
+                    'dialog': [[round(s, 2), round(e, 2)] for k, s, e in chunks if k == 'd'],
+                    'dialog_secs': sum(e - s for k, s, e in chunks if k == 'd'),
+                    'silence_secs': sum(e - s for k, s, e in chunks if k == 's'),
+                    'pgs': False,
+                    'used_vocals': used_vocals,
+                }
+
             chunks, duration, is_pgs, _ = core.speed_map(path, work, srt or None, track)
             # Cache extracted text SRT so Preview / Speed up don't re-scan the MKV
             if not srt and not is_pgs:
@@ -161,6 +199,7 @@ class Api:
             'dialog_secs': sum(e - s for k, s, e in chunks if k == 'd'),
             'silence_secs': sum(e - s for k, s, e in chunks if k == 's'),
             'pgs': is_pgs,
+            'used_vocals': False,
         }
 
     def exists(self, path):
@@ -177,22 +216,33 @@ class Api:
     def run(self, o):
         import splitspeedconcatV2 as core
         args = ['-i', o['path'], '-ds', str(o['ds']), '-ss', str(o['ss']), '--audio_track', str(o['audio'])]
-        cached_srt = None if o['srt'] else self._sub_cache.get((o['path'], o['sub']))
-        if o['srt']:
-            args += ['-s', o['srt']]
-        elif cached_srt and os.path.exists(cached_srt):
-            args += ['-s', cached_srt]
+        auto_speech = bool(o.get('auto_speech'))
+        if auto_speech:
+            args += ['--detect_speech', '--vocal_extract', o.get('vocal_extract', 'auto')]
+            cache_key = (o['path'], int(o['audio']), o.get('vocal_extract', 'auto'))
+            if cache_key in self._speech_cache:
+                chunks, _ = self._speech_cache[cache_key]
+                cached_json = os.path.join(self._workdir, 'speech_chunks_%d.json' % (self._runs + 1))
+                with open(cached_json, 'w', encoding='utf-8') as f:
+                    json.dump(chunks, f)
+                args += ['--chunks_json', cached_json]
         else:
-            args += ['-emkv', '--subtitle_track', str(o['sub'])]
-        if o['burn']:
-            args.append('-b')
+            cached_srt = None if o['srt'] else self._sub_cache.get((o['path'], o['sub']))
+            if o['srt']:
+                args += ['-s', o['srt']]
+            elif cached_srt and os.path.exists(cached_srt):
+                args += ['-s', cached_srt]
+            else:
+                args += ['-emkv', '--subtitle_track', str(o['sub'])]
+            if o['burn']:
+                args.append('-b')
         args += QUALITY.get(o['quality'], [])
         self._preview_vtt = ''
         if o['preview']:
             self._runs += 1
             out = os.path.join(self._workdir, 'preview%d.mp4' % self._runs)
             args += ['--start', str(o['start']), '--duration', str(o['length'])]
-            if o['burn'] and '--hard_burn' not in QUALITY.get(o['quality'], []):
+            if not auto_speech and o['burn'] and '--hard_burn' not in QUALITY.get(o['quality'], []):
                 self._preview_vtt = os.path.join(self._workdir, 'preview%d.vtt' % self._runs)
                 args += ['--write_vtt', self._preview_vtt]
         else:

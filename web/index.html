@@ -396,10 +396,13 @@
         <div class="grow path" id="srtPath"><small>No .srt file chosen</small></div>
         <button class="sm" id="pickSrtBtn">Choose .srt…</button>
       </div>
-      <div class="row">
+      <div class="row" id="burnRow">
         <label>Include subs</label>
         <div class="grow sub">Mux synced default+forced soft subtitles into output</div>
         <label class="switch"><input type="checkbox" id="burn" checked><span></span></label>
+      </div>
+      <div class="note" id="speechNote" style="display:none">
+        Audio-based speech/silence detection active (voice-band adaptive VAD, no subtitles needed).
       </div>
       <div class="note warn" id="pgsNote" style="display:none">
         Image-based (PGS) track detected: every cue counts as dialogue. Output defaults to MKV to keep lossless PGS subtitles.
@@ -521,6 +524,7 @@ const S = {
   analyzing: false,
   mapToken: 0,
   subCache: new Map(), // subTrackIdx -> rawSrt
+  speechCache: new Map(), // audioTrackIdx -> chunks
   busy: false,
   result: null,        // { file, url, vttUrl, name, isMkv }
   previewUrl: null,
@@ -701,6 +705,7 @@ async function loadVideoFile(file) {
   $('toast').className = '';
   clearResult();
   S.subCache.clear();
+  S.speechCache.clear();
   S.rawSrt = null;
   S.displaySrt = null;
   S.srtName = null;
@@ -731,8 +736,9 @@ async function loadVideoFile(file) {
 
     $('subs').innerHTML =
       info.subs.map((s, i) => `<option value="${i}">${esc(s.label)}</option>`).join('') +
+      `<option value="auto">Auto-detect speech (no subtitles)</option>` +
       `<option value="ext">External .srt file…</option>`;
-    $('subs').value = info.subsDefault >= 0 ? info.subsDefault : 'ext';
+    $('subs').value = info.subsDefault >= 0 ? info.subsDefault : 'auto';
 
     setContainer(info.defIsPgs ? 'mkv' : 'mp4');
 
@@ -777,8 +783,21 @@ function updateContainerNote() {
 /* ── subtitles -> speed map ─────────────────────────────────────────────── */
 
 function subsChanged() {
-  const ext = $('subs').value === 'ext';
+  const val = $('subs').value;
+  const ext = val === 'ext';
+  const auto = val === 'auto';
   $('srtRow').style.display = ext ? '' : 'none';
+  $('burnRow').style.display = auto ? 'none' : '';
+  $('speechNote').style.display = auto ? '' : 'none';
+  if (auto) {
+    S.isPgs = false;
+    S.rawSrt = null;
+    S.displaySrt = null;
+    $('pgsNote').style.display = 'none';
+    updateContainerNote();
+    analyzeSpeech(Number($('audio').value));
+    return;
+  }
   if (ext) {
     S.isPgs = false;
     $('pgsNote').style.display = 'none';
@@ -798,7 +817,49 @@ function subsChanged() {
     buildMapFromSrt(S.rawSrt, false);
     return;
   }
-  analyzeEmbedded(Number($('subs').value));
+  analyzeEmbedded(Number(val));
+}
+
+async function analyzeSpeech(audioIdx) {
+  const token = ++S.mapToken;
+  if (S.speechCache.has(audioIdx)) {
+    applyChunks(S.speechCache.get(audioIdx));
+    return;
+  }
+  S.chunks = null;
+  S.analyzing = true;
+  updateButtons();
+  drawTimeline();
+  estimate();
+  $('tlInfo').textContent = 'Detecting speech & silences…';
+  try {
+    const res = await callWorker({ type: 'detect_speech', file: S.file, audioTrack: audioIdx });
+    if (token !== S.mapToken) return;
+    S.speechCache.set(audioIdx, res.chunks);
+    S.analyzing = false;
+    applyChunks(res.chunks);
+  } catch (e) {
+    if (token !== S.mapToken) return;
+    S.analyzing = false;
+    $('tlInfo').textContent = '';
+    showError(e);
+    updateButtons();
+    drawTimeline();
+    estimate();
+  }
+}
+
+function applyChunks(chunks) {
+  S.chunks = chunks;
+  S.dialogSecs = chunks.reduce((a, [k, s, e]) => a + (k === 'd' ? e - s : 0), 0);
+  S.silenceSecs = chunks.reduce((a, [k, s, e]) => a + (k === 's' ? e - s : 0), 0);
+  const total = S.dialogSecs + S.silenceSecs || 1;
+  const pct = Math.round((100 * S.dialogSecs) / total);
+  $('tlInfo').textContent = `${pct}% speech`;
+  autoPreview();
+  updateButtons();
+  drawTimeline();
+  estimate();
 }
 
 async function loadExternalSrt(file) {
@@ -1034,9 +1095,11 @@ async function runJob(preview) {
 
   const ds = Number($('ds').value);
   const ss = Number($('ss').value);
-  const burn = $('burn').checked;
-  const extSub = $('subs').value === 'ext';
-  const subTrack = extSub ? -1 : Number($('subs').value);
+  const val = $('subs').value;
+  const extSub = val === 'ext';
+  const autoSpeech = val === 'auto';
+  const burn = !autoSpeech && $('burn').checked;
+  const subTrack = (extSub || autoSpeech) ? -1 : Number(val);
   const audioTrack = Number($('audio').value);
 
   // Preview always uses MP4 for browser <video> playback unless user chose MKV for full run
@@ -1215,6 +1278,9 @@ $('srtInput').onchange = e => {
 $('subs').onchange = () => {
   if ($('subs').value === 'ext') S.srtName = null;
   subsChanged();
+};
+$('audio').onchange = () => {
+  if ($('subs').value === 'auto') analyzeSpeech(Number($('audio').value));
 };
 $('burn').onchange = updateContainerNote;
 $('ds').oninput = $('ss').oninput = sliders;

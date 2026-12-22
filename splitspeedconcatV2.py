@@ -297,11 +297,40 @@ def extract_subs_from_mkv(input_path, track, out_path, codec=None):
     return is_pgs
 
 
-def speed_map(raw, workdir, subtitle_file=None, subtitle_track=0):
-    """Chunks for `raw` from an external SRT, or from embedded sub stream
-    `subtitle_track` when subtitle_file is None. Returns
-    (chunks, duration, is_pgs, cleaned_srt_path)."""
+def speed_map(
+    raw,
+    workdir,
+    subtitle_file=None,
+    subtitle_track=0,
+    *,
+    detect_speech=False,
+    audio_track=0,
+    vocal_extract='auto',
+    speech_threshold=0.35,
+    min_silence=0.90,
+    pad_start=0.22,
+    pad_end=0.28,
+):
+    """Chunks for `raw` from an external SRT, embedded sub stream `subtitle_track`,
+    or neural audio speech/silence detection (`detect_speech=True`).
+
+    Returns (chunks, duration, is_pgs, cleaned_srt_path).
+    """
     duration, _fps, _vc, sub_codec = probe_media(raw, subtitle_track)
+    if detect_speech:
+        import speech_detect
+        chunks, _meta = speech_detect.detect_speech_chunks(
+            raw,
+            duration,
+            audio_track=audio_track,
+            vocal_extract=vocal_extract,
+            threshold=speech_threshold,
+            min_silence=min_silence,
+            pad_start=pad_start,
+            pad_end=pad_end,
+        )
+        return chunks, duration, False, None
+
     is_pgs = False
     if subtitle_file:
         srt_in = subtitle_file
@@ -518,8 +547,8 @@ def _escape_filter_path(p):
     return p.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'").replace('[', '\\[').replace(']', '\\]')
 
 
-def run_fast_zero_reencode(engine, raw, out_file, chunks, args, is_pgs, display_srt, slice_bounds=None):
-    workdir = os.path.dirname(display_srt)
+def run_fast_zero_reencode(engine, raw, out_file, chunks, args, is_pgs, display_srt, slice_bounds=None, workdir=None):
+    workdir = workdir or (os.path.dirname(display_srt) if display_srt else tempfile.gettempdir())
     tsv_path = os.path.join(workdir, 'chunks.tsv')
     write_chunks_tsv(chunks, args.dialogue_speed, args.silence_speed, tsv_path)
 
@@ -538,7 +567,7 @@ def run_fast_zero_reencode(engine, raw, out_file, chunks, args, is_pgs, display_
     if args.burn_subtitles:
         if is_pgs:
             cmd += ['--sub-track', str(args.subtitle_track)]
-        else:
+        elif display_srt:
             wsrt = os.path.join(workdir, 'warped.srt')
             vtt_path = args.write_vtt if getattr(args, 'write_vtt', None) else None
             warp_srt(display_srt, chunks, args.dialogue_speed, args.silence_speed, wsrt, out_vtt_path=vtt_path)
@@ -667,9 +696,10 @@ def run_legacy_ffmpeg(raw, out_file, chunks, args, is_pgs, clean_srt_path):
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Modifies a video file to play at different speeds when there is sound vs. silence.'
+        description='Modifies a video file (or YouTube URL) to play at different speeds during speech vs. silence.'
     )
-    parser.add_argument('-i', '--input_file', required=True, help='the video file you want modified')
+    parser.add_argument('-i', '--input_file', help='local video file or YouTube / yt-dlp URL')
+    parser.add_argument('--url', help='YouTube / yt-dlp video URL (alias for passing a URL to -i)')
     parser.add_argument('-s', '--subtitle_file', help='SRT file driving the speed map')
     parser.add_argument('-emkv', '--extract_subs_mkv', action='store_true', help='extract subs from input mkv')
     parser.add_argument('--subtitle_track', type=int, default=0, help='which embedded sub stream to use with -emkv (0-indexed within subtitle streams)')
@@ -688,36 +718,101 @@ def main():
     parser.add_argument('--no_thin', action='store_true', help='keep all non-reference B-frames even during high-speed silence')
     parser.add_argument('--max_fps', type=float, default=48.0, help='thin non-ref B-frames during silence when effective fps exceeds this (default 48.0)')
     parser.add_argument('--audio_encoder', default='auto', choices=['auto', 'aac_at', 'aac_fast', 'aac'], help='audio encoder for fast engine (default auto)')
+    # Audio speech/silence detection (for videos without subtitles)
+    parser.add_argument('--detect_speech', action='store_true', help='detect speech vs silence directly from audio (automatic when no -s/-emkv given)')
+    parser.add_argument('--vocal_extract', default='auto', choices=['auto', 'always', 'never'], help='extract vocals before silence analysis to ignore music/SFX/noise (default auto)')
+    parser.add_argument('--speech_threshold', type=float, default=0.35, help='neural VAD speech threshold 0..1 (default 0.35; lower = more sensitive)')
+    parser.add_argument('--min_silence', type=float, default=0.90, help='minimum silence gap in seconds to speed up (default 0.90)')
+    parser.add_argument('--pad_start', type=float, default=0.22, help='safety padding in seconds before each speech segment (default 0.22)')
+    parser.add_argument('--pad_end', type=float, default=0.28, help='safety padding in seconds after each speech segment (default 0.28)')
+    # YouTube / yt-dlp options
+    parser.add_argument('--yt_subs', action='store_true', help='for URLs, download subtitles via yt-dlp instead of using audio speech detection')
+    parser.add_argument('--yt_lang', default='en', help='subtitle language for --yt_subs (default en)')
+    parser.add_argument('--yt_max_height', type=int, default=None, help='cap downloaded YouTube video height (e.g. 1080)')
+    parser.add_argument('--keep_download', action='store_true', help='keep the source video downloaded by yt-dlp')
+    parser.add_argument('--chunks_json', help=argparse.SUPPRESS)
     parser.add_argument('--write_vtt', help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     t0 = timeit.default_timer()
-    raw = args.input_file
-    logging.basicConfig(filename=raw + '.log', level=logging.INFO)
-    logging.info('Start %s', datetime.now().isoformat())
+    src_arg = args.url or args.input_file
+    if not src_arg:
+        sys.exit('Error: provide -i <video_or_url> or --url <url>')
 
     workdir = tempfile.mkdtemp(prefix='ssfwd_')
+    downloaded_from_url = False
+    url_default_out = None
     try:
-        if not args.extract_subs_mkv and not args.subtitle_file:
-            sys.exit('--subtitle_file is required when -emkv is not given')
-        duration, src_fps, _v_codec, sub_codec = probe_media(raw, args.subtitle_track)
-        is_pgs = False
-        if args.extract_subs_mkv:
-            srt_in = os.path.join(workdir, 'subs.srt')
-            is_pgs = extract_subs_from_mkv(raw, args.subtitle_track, srt_in, codec=sub_codec)
+        import yt_downloader
+        if yt_downloader.is_url(src_arg):
+            downloaded_from_url = True
+            dl_dir = os.path.dirname(os.path.abspath(args.output)) if (args.keep_download and args.output) else (
+                os.getcwd() if args.keep_download else os.path.join(workdir, 'yt')
+            )
+            dl = yt_downloader.download_url(
+                src_arg,
+                dl_dir,
+                want_subs=args.yt_subs,
+                sub_lang=args.yt_lang,
+                max_height=args.yt_max_height,
+            )
+            raw = dl['video_path']
+            if args.yt_subs and dl['subtitle_path'] and not args.subtitle_file:
+                args.subtitle_file = dl['subtitle_path']
+            elif args.yt_subs and not dl['subtitle_path']:
+                print('Note: no YouTube subtitles found; falling back to neural speech detection.', flush=True)
+            if not args.output:
+                stem = os.path.splitext(os.path.basename(raw))[0]
+                url_default_out = os.path.join(os.getcwd(), stem + '_output.mp4')
         else:
-            srt_in = args.subtitle_file
+            raw = src_arg
 
-        with open(srt_in, 'r', encoding='utf-8', errors='ignore') as f:
-            raw_content = f.read()
-        display_srt_path = os.path.join(workdir, 'display.srt')
-        with open(display_srt_path, 'w', encoding='utf-8') as f:
-            f.write(clean_srt_display(raw_content))
-        clean_srt_path = os.path.join(workdir, 'cleaned.srt')
-        with open(clean_srt_path, 'w', encoding='utf-8') as f:
-            f.write(clean_srt_content(raw_content) + end_subtitle_block(duration))
+        log_path = os.path.join(workdir, 'run.log') if downloaded_from_url else (raw + '.log')
+        logging.basicConfig(filename=log_path, level=logging.INFO)
+        logging.info('Start %s', datetime.now().isoformat())
 
-        chunks = compute_chunks(clean_srt_path, duration)
+        duration, src_fps, _v_codec, sub_codec = probe_media(raw, args.subtitle_track)
+        has_sub_source = bool(args.extract_subs_mkv or args.subtitle_file)
+        use_speech_detect = args.detect_speech or not has_sub_source
+
+        is_pgs = False
+        display_srt_path = None
+        clean_srt_path = None
+
+        if has_sub_source:
+            if args.extract_subs_mkv:
+                srt_in = os.path.join(workdir, 'subs.srt')
+                is_pgs = extract_subs_from_mkv(raw, args.subtitle_track, srt_in, codec=sub_codec)
+            else:
+                srt_in = args.subtitle_file
+
+            with open(srt_in, 'r', encoding='utf-8', errors='ignore') as f:
+                raw_content = f.read()
+            display_srt_path = os.path.join(workdir, 'display.srt')
+            with open(display_srt_path, 'w', encoding='utf-8') as f:
+                f.write(clean_srt_display(raw_content))
+            clean_srt_path = os.path.join(workdir, 'cleaned.srt')
+            with open(clean_srt_path, 'w', encoding='utf-8') as f:
+                f.write(clean_srt_content(raw_content) + end_subtitle_block(duration))
+
+        if args.chunks_json and os.path.exists(args.chunks_json):
+            with open(args.chunks_json, 'r', encoding='utf-8') as f:
+                chunks = [(c[0], float(c[1]), float(c[2])) for c in json.load(f)]
+        elif use_speech_detect:
+            import speech_detect
+            chunks, _meta = speech_detect.detect_speech_chunks(
+                raw,
+                duration,
+                audio_track=args.audio_track,
+                vocal_extract=args.vocal_extract,
+                threshold=args.speech_threshold,
+                min_silence=args.min_silence,
+                pad_start=args.pad_start,
+                pad_end=args.pad_end,
+            )
+        else:
+            chunks = compute_chunks(clean_srt_path, duration)
+
         slice_bounds = None
         if args.start or args.duration:
             end = min(duration, args.start + args.duration) if args.duration else duration
@@ -734,9 +829,11 @@ def main():
         print('Expected output duration: %.1fs' % out_secs, flush=True)
 
         # Smart output path & PGS container handling
-        use_hard_burn = args.hard_burn
+        use_hard_burn = args.hard_burn and bool(display_srt_path or is_pgs)
         if args.output:
             out_file = args.output
+        elif url_default_out:
+            out_file = url_default_out
         elif is_pgs and args.burn_subtitles and not use_hard_burn:
             out_file = raw + '_output.mkv'
         else:
@@ -753,9 +850,10 @@ def main():
                 print('Mode: optimized hard-burn (lossless warp + parallel audio + single-pass burn)', flush=True)
                 run_hard_burn(engine, raw, out_file, chunks, args, is_pgs, display_srt_path, src_fps, slice_bounds)
             else:
-                sub_mode = ('warped PGS (MKV)' if is_pgs else ('warped soft subs (%s)' % ('SRT' if is_out_mkv else 'mov_text'))) if args.burn_subtitles else 'none'
+                has_subs_out = args.burn_subtitles and (is_pgs or bool(display_srt_path))
+                sub_mode = ('warped PGS (MKV)' if is_pgs else ('warped soft subs (%s)' % ('SRT' if is_out_mkv else 'mov_text'))) if has_subs_out else 'none'
                 print('Mode: lossless zero-reencode (video copy + parallel audio, subs=%s)' % sub_mode, flush=True)
-                run_fast_zero_reencode(engine, raw, out_file, chunks, args, is_pgs, display_srt_path, slice_bounds)
+                run_fast_zero_reencode(engine, raw, out_file, chunks, args, is_pgs, display_srt_path, slice_bounds, workdir=workdir)
         else:
             print('Note: native engine unavailable; using ffmpeg filtergraph fallback', flush=True)
             run_legacy_ffmpeg(raw, out_file, chunks, args, is_pgs, clean_srt_path)

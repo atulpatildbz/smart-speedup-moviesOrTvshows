@@ -141,7 +141,7 @@ build_wasm() {
     -sMODULARIZE=1 \
     -sEXPORT_NAME="createFastSpeedup" \
     -sENVIRONMENT="worker,node" \
-    -sEXPORTED_FUNCTIONS='["_wasm_probe","_wasm_extract_subs","_wasm_speedup","_wasm_free","_malloc","_free"]' \
+    -sEXPORTED_FUNCTIONS='["_wasm_probe","_wasm_extract_subs","_wasm_detect_speech","_wasm_speedup","_wasm_free","_malloc","_free"]' \
     -sEXPORTED_RUNTIME_METHODS='["ccall","cwrap","UTF8ToString","stringToUTF8","lengthBytesUTF8","HEAPU8"]' \
     -sSTACK_SIZE=2097152 \
     -sDEFAULT_PTHREAD_STACK_SIZE=2097152 \

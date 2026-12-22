@@ -368,6 +368,27 @@ async function runSuite(mode, threads) {
     assert.equal(rc3, 0);
     assertZeroDecodeErrors(out3);
     console.log(`  [PASS] Preview slice (12s window) -> MP4 in ${dt3.toFixed(2)}s`);
+
+    // ── Fixture 4: Browser-native no-subtitle speech/silence detection ───
+    const nosub = path.join(td, 'nosub.mp4');
+    run('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', 'color=c=black:s=160x90:r=24:d=12',
+      '-f', 'lavfi', '-i', "aevalsrc='if(between(t,3,6),0.5*sin(2*PI*500*t),0)':s=48000:d=12",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac',
+      nosub,
+    ]);
+    io = attachFileIO(mod, nosub, null);
+    const dPtr = mod.ccall('wasm_detect_speech', 'number', ['string', 'number', 'number', 'number', 'number'],
+      ['nosub.mp4', 0, 0.90, 0.22, 0.28]);
+    assert.ok(dPtr, 'wasm_detect_speech returned null');
+    const det = JSON.parse(mod.UTF8ToString(dPtr));
+    mod._wasm_free(dPtr);
+    io.close();
+    const dSegs = det.chunks.filter(([k]) => k === 'd');
+    assert.equal(dSegs.length, 1, `Expected 1 speech segment, got ${JSON.stringify(det.chunks)}`);
+    assert.ok(dSegs[0][1] <= 3.0 && dSegs[0][2] >= 6.0, `Speech segment should cover 3..6s: ${JSON.stringify(dSegs[0])}`);
+    console.log(`  [PASS] Browser WASM no-subtitle speech detection (detected ${dSegs[0][1].toFixed(2)}s..${dSegs[0][2].toFixed(2)}s)`);
   } finally {
     fs.rmSync(td, { recursive: true, force: true });
     // In Node MT builds, Emscripten keeps a pthread pool alive; exit cleanly after both suites

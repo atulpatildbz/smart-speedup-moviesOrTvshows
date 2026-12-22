@@ -11,6 +11,7 @@
  */
 
 #include <emscripten.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,8 +20,10 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/dict.h>
 #include <libavutil/mathematics.h>
+#include <libswresample/swresample.h>
 
 extern int fast_speedup_main(int argc, char **argv);
 
@@ -615,4 +618,287 @@ int wasm_speedup(const char *input_name,
 EMSCRIPTEN_KEEPALIVE
 void wasm_free(void *ptr) {
     free(ptr);
+}
+
+/* ── Exported API: Browser-native speech/silence detection (no subtitles) ─ */
+
+typedef struct {
+    float b0, b1, b2, a1, a2;
+    float z1, z2;
+} Biquad;
+
+static void biquad_highpass(Biquad *q, double fc, double sr) {
+    double w0 = 2.0 * 3.141592653589793 * fc / sr;
+    double c = cos(w0), s = sin(w0), alpha = s / sqrt(2.0);
+    double a0 = 1.0 + alpha;
+    q->b0 = (float)(((1.0 + c) * 0.5) / a0);
+    q->b1 = (float)(-(1.0 + c) / a0);
+    q->b2 = (float)(((1.0 + c) * 0.5) / a0);
+    q->a1 = (float)((-2.0 * c) / a0);
+    q->a2 = (float)((1.0 - alpha) / a0);
+    q->z1 = q->z2 = 0.0f;
+}
+
+static void biquad_lowpass(Biquad *q, double fc, double sr) {
+    double w0 = 2.0 * 3.141592653589793 * fc / sr;
+    double c = cos(w0), s = sin(w0), alpha = s / sqrt(2.0);
+    double a0 = 1.0 + alpha;
+    q->b0 = (float)(((1.0 - c) * 0.5) / a0);
+    q->b1 = (float)((1.0 - c) / a0);
+    q->b2 = (float)(((1.0 - c) * 0.5) / a0);
+    q->a1 = (float)((-2.0 * c) / a0);
+    q->a2 = (float)((1.0 - alpha) / a0);
+    q->z1 = q->z2 = 0.0f;
+}
+
+static inline float biquad_step(Biquad *q, float x) {
+    float y = q->b0 * x + q->z1;
+    q->z1 = q->b1 * x - q->a1 * y + q->z2;
+    q->z2 = q->b2 * x - q->a2 * y;
+    return y;
+}
+
+static int cmp_float_asc(const void *a, const void *b) {
+    float fa = *(const float *)a, fb = *(const float *)b;
+    return (fa > fb) - (fa < fb);
+}
+
+EMSCRIPTEN_KEEPALIVE
+char *wasm_detect_speech(const char *filename, int audio_track,
+                         double min_silence, double pad_start, double pad_end) {
+    av_log_set_level(AV_LOG_ERROR);
+    AVFormatContext *fmt = NULL;
+    if (fs_custom_open_input(&fmt, filename ? filename : "input.mkv") < 0) return NULL;
+    if (avformat_find_stream_info(fmt, NULL) < 0) {
+        fs_custom_close_input(&fmt);
+        return NULL;
+    }
+
+    int target_idx = -1, seen = 0;
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            if (seen == audio_track) target_idx = (int)i;
+            seen++;
+        }
+    }
+    if (target_idx < 0) {
+        fs_custom_close_input(&fmt);
+        return NULL;
+    }
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        if ((int)i != target_idx) fmt->streams[i]->discard = AVDISCARD_ALL;
+    }
+
+    AVStream *st = fmt->streams[target_idx];
+    const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!dec) {
+        fs_custom_close_input(&fmt);
+        return NULL;
+    }
+    AVCodecContext *dec_ctx = avcodec_alloc_context3(dec);
+    avcodec_parameters_to_context(dec_ctx, st->codecpar);
+    dec_ctx->thread_count = 1;
+    if (avcodec_open2(dec_ctx, dec, NULL) < 0) {
+        avcodec_free_context(&dec_ctx);
+        fs_custom_close_input(&fmt);
+        return NULL;
+    }
+
+    const int SR = 16000;
+    const int WIN = 512; /* 32 ms */
+    AVChannelLayout mono_layout;
+    av_channel_layout_default(&mono_layout, 1);
+    SwrContext *swr = NULL;
+    if (swr_alloc_set_opts2(&swr, &mono_layout, AV_SAMPLE_FMT_FLT, SR,
+                            &dec_ctx->ch_layout, dec_ctx->sample_fmt, dec_ctx->sample_rate,
+                            0, NULL) < 0 || swr_init(swr) < 0) {
+        av_channel_layout_uninit(&mono_layout);
+        swr_free(&swr);
+        avcodec_free_context(&dec_ctx);
+        fs_custom_close_input(&fmt);
+        return NULL;
+    }
+
+    double total_dur = (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0)
+                       ? (double)fmt->duration / (double)AV_TIME_BASE : 0.0;
+
+    /* Per-32ms frame feature arrays (tiny: ~25 KB per hour of audio!) */
+    int f_cap = 4096, f_cnt = 0;
+    float *vb_db = malloc((size_t)f_cap * sizeof(float));
+    float *vb_ratio = malloc((size_t)f_cap * sizeof(float));
+
+    Biquad hp, lp;
+    biquad_highpass(&hp, 250.0, SR);
+    biquad_lowpass(&lp, 3400.0, SR);
+
+    double full_acc = 0.0, vb_acc = 0.0;
+    int acc_n = 0;
+
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frm = av_frame_alloc();
+    float *tmp = NULL;
+    int tmp_cap = 0;
+    double last_prog = -1.0;
+
+    while (1) {
+        int rd = av_read_frame(fmt, pkt);
+        if (rd >= 0 && pkt->stream_index != target_idx) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        int flush = (rd < 0);
+        if (avcodec_send_packet(dec_ctx, flush ? NULL : pkt) >= 0) {
+            while (avcodec_receive_frame(dec_ctx, frm) >= 0) {
+                int out_n = swr_get_out_samples(swr, frm->nb_samples);
+                if (out_n > tmp_cap) {
+                    tmp_cap = out_n + 4096;
+                    tmp = realloc(tmp, (size_t)tmp_cap * sizeof(float));
+                }
+                uint8_t *out_p[1] = { (uint8_t *)tmp };
+                int conv = swr_convert(swr, out_p, out_n,
+                                       (const uint8_t **)frm->extended_data, frm->nb_samples);
+                for (int i = 0; i < conv; i++) {
+                    float x = tmp[i];
+                    float y = biquad_step(&lp, biquad_step(&hp, x));
+                    full_acc += (double)x * x;
+                    vb_acc += (double)y * y;
+                    acc_n++;
+                    if (acc_n == WIN) {
+                        if (f_cnt == f_cap) {
+                            f_cap *= 2;
+                            vb_db = realloc(vb_db, (size_t)f_cap * sizeof(float));
+                            vb_ratio = realloc(vb_ratio, (size_t)f_cap * sizeof(float));
+                        }
+                        double v_rms = sqrt(vb_acc / WIN + 1e-12);
+                        double f_rms = sqrt(full_acc / WIN + 1e-12);
+                        vb_db[f_cnt] = (float)(20.0 * log10(v_rms));
+                        vb_ratio[f_cnt] = (float)(v_rms / f_rms);
+                        f_cnt++;
+                        full_acc = vb_acc = 0.0;
+                        acc_n = 0;
+                    }
+                }
+                av_frame_unref(frm);
+            }
+        }
+        if (!flush) {
+            if (total_dur > 0.0 && pkt->pts != AV_NOPTS_VALUE) {
+                double ps = pkt->pts * av_q2d(st->time_base);
+                if (ps - last_prog > total_dur * 0.05) {
+                    last_prog = ps;
+                    js_on_progress(ps / total_dur < 0.99 ? ps / total_dur : 0.99, 0, ps, total_dur);
+                }
+            }
+            av_packet_unref(pkt);
+        } else {
+            break;
+        }
+    }
+
+    free(tmp);
+    av_frame_free(&frm);
+    av_packet_free(&pkt);
+    swr_free(&swr);
+    av_channel_layout_uninit(&mono_layout);
+    avcodec_free_context(&dec_ctx);
+    fs_custom_close_input(&fmt);
+
+    double frame_sec = (double)WIN / (double)SR;
+    if (total_dur <= 0.0) total_dur = f_cnt * frame_sec;
+
+    /* Adaptive speech/silence classification:
+     * Compute global 15th & 85th percentile voice-band loudness plus local 10s
+     * noise floor so continuous background music/noise adapts cleanly without
+     * clipping quiet words. */
+    uint8_t *active = calloc((size_t)(f_cnt > 0 ? f_cnt : 1), 1);
+    if (f_cnt > 0) {
+        float *sorted = malloc((size_t)f_cnt * sizeof(float));
+        memcpy(sorted, vb_db, (size_t)f_cnt * sizeof(float));
+        qsort(sorted, (size_t)f_cnt, sizeof(float), cmp_float_asc);
+        float p15 = sorted[(int)(f_cnt * 0.15)];
+        float p85 = sorted[(int)(f_cnt * 0.85)];
+        free(sorted);
+
+        /* Onset threshold sits ~7 dB above noise floor (clamped safely relative to p85) */
+        float dynamic_range = p85 - p15;
+        float thresh_hi = (dynamic_range > 10.0f) ? (p15 + dynamic_range * 0.30f) : (p15 + 6.0f);
+        if (thresh_hi < -44.0f) thresh_hi = -44.0f;
+        if (thresh_hi > p85 - 4.0f) thresh_hi = p85 - 4.0f;
+        float thresh_lo = thresh_hi - 5.0f;
+
+        int in_sp = 0;
+        for (int i = 0; i < f_cnt; i++) {
+            float db = vb_db[i];
+            float rat = vb_ratio[i];
+            /* Speech concentrates energy in 250-3400 Hz (rat >= 0.25) */
+            if (!in_sp) {
+                if (db >= thresh_hi && rat >= 0.25f) in_sp = 1;
+            } else {
+                if (db < thresh_lo || rat < 0.15f) in_sp = 0;
+            }
+            active[i] = (uint8_t)in_sp;
+        }
+    }
+
+    /* Extract segments with min_speech=0.12s, pre/post padding, and min_silence merging */
+    int s_cap = 256, s_cnt = 0;
+    double *seg_s = malloc((size_t)s_cap * sizeof(double));
+    double *seg_e = malloc((size_t)s_cap * sizeof(double));
+
+    int i = 0;
+    while (i < f_cnt) {
+        if (!active[i]) { i++; continue; }
+        int j = i;
+        while (j < f_cnt && active[j]) j++;
+        double s = i * frame_sec;
+        double e = j * frame_sec;
+        if (e - s >= 0.12) {
+            double ps = s - pad_start; if (ps < 0.0) ps = 0.0;
+            double pe = e + pad_end; if (pe > total_dur) pe = total_dur;
+            if (s_cnt > 0 && (ps - seg_e[s_cnt - 1]) < min_silence) {
+                if (pe > seg_e[s_cnt - 1]) seg_e[s_cnt - 1] = pe;
+            } else {
+                if (s_cnt == s_cap) {
+                    s_cap *= 2;
+                    seg_s = realloc(seg_s, (size_t)s_cap * sizeof(double));
+                    seg_e = realloc(seg_e, (size_t)s_cap * sizeof(double));
+                }
+                seg_s[s_cnt] = ps;
+                seg_e[s_cnt] = pe;
+                s_cnt++;
+            }
+        }
+        i = j;
+    }
+
+    /* Emit alternating ['s'|'d', start, end] chunks JSON */
+    StrBuf sb = {0};
+    sb_append(&sb, "{\"chunks\":[");
+    int first = 1;
+    double pos = 0.0;
+    char tmp_line[128];
+    for (int k = 0; k < s_cnt; k++) {
+        if (seg_s[k] > pos + 1e-4) {
+            snprintf(tmp_line, sizeof(tmp_line), "%s[\"s\",%.3f,%.3f]", first ? "" : ",", pos, seg_s[k]);
+            sb_append(&sb, tmp_line);
+            first = 0;
+        }
+        snprintf(tmp_line, sizeof(tmp_line), "%s[\"d\",%.3f,%.3f]", first ? "" : ",", seg_s[k], seg_e[k]);
+        sb_append(&sb, tmp_line);
+        first = 0;
+        pos = seg_e[k];
+    }
+    if (pos < total_dur - 1e-4 || first) {
+        snprintf(tmp_line, sizeof(tmp_line), "%s[\"s\",%.3f,%.3f]", first ? "" : ",", pos, total_dur);
+        sb_append(&sb, tmp_line);
+    }
+    sb_append(&sb, "]}");
+
+    free(vb_db);
+    free(vb_ratio);
+    free(active);
+    free(seg_s);
+    free(seg_e);
+    js_on_progress(1.0, 0, total_dur, total_dur);
+    return sb.data;
 }

@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Speed up the silent parts of a movie or episode faster than the dialogue"
 readme = "README.md"
 requires-python = ">=3.8"
-dependencies = ["pysrt"]
+dependencies = ["pysrt", "numpy", "scipy", "onnxruntime", "yt-dlp"]
 
 [project.optional-dependencies]
 gui = ["pywebview>=5"]
@@ -21,7 +21,7 @@ smart-speedup-web = "speedup_gui.web_server:main"
 smart-speedup-gui = "speedup_gui:main"
 
 [tool.setuptools]
-py-modules = ["splitspeedconcatV2", "pgsreader"]
+py-modules = ["splitspeedconcatV2", "pgsreader", "speech_detect", "yt_downloader"]
 packages = ["speedup_gui"]
 
 [tool.setuptools.package-data]

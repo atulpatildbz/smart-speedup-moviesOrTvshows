@@ -65,7 +65,14 @@ Drop in (or choose) a video, pick the audio and subtitle tracks, and drag the sp
 ## Usage
 
 ```sh
+# With subtitles (external .srt or embedded MKV SRT/PGS)
 python splitspeedconcatV2.py -i <video> -s <subs.srt> -ds <dialog_speed> -ss <silence_speed> [-b]
+
+# Without subtitles — automatic neural speech/silence detection (extracts vocals if music/SFX detected)
+python splitspeedconcatV2.py -i <video> -ds 1.5 -ss 3.5
+
+# Directly from a YouTube URL (downloads via yt-dlp, detects speech/silences with vocal extraction, speeds up)
+python splitspeedconcatV2.py -i "https://www.youtube.com/watch?v=..." -ds 1.5 -ss 3.5
 ```
 
 Common invocations:
@@ -76,6 +83,14 @@ python splitspeedconcatV2.py -i episode.mkv -s episode.srt -ds 1.5 -ss 3.5 -b
 
 # Pull embedded SRT or PGS track from MKV (PGS automatically defaults to .mkv to stay ~100x lossless)
 python splitspeedconcatV2.py -i episode.mkv -emkv --subtitle_track 0 -ds 1.5 -ss 3.5 -b
+
+# No subtitles: auto vocal extraction (Kim_Vocal_2 MDX-Net) + Silero VAD v5
+python splitspeedconcatV2.py -i lecture_or_movie.mp4 -ds 1.5 -ss 3.5
+python splitspeedconcatV2.py -i noisy_action_scene.mp4 -ds 1.5 -ss 3.5 --vocal_extract always
+
+# YouTube URL via yt-dlp (uses neural speech detection by default, or pass --yt_subs for YouTube subtitles)
+python splitspeedconcatV2.py -i "https://www.youtube.com/watch?v=..." -ds 1.5 -ss 3.5 --yt_max_height 1080
+python splitspeedconcatV2.py -i "https://www.youtube.com/watch?v=..." -ds 1.5 -ss 3.5 --yt_subs -b
 
 # Pixel-burned subtitles (optimized 2-stage hardware pipeline)
 python splitspeedconcatV2.py -i episode.mkv -emkv -ds 1.5 -ss 3.5 -b --hard_burn
@@ -89,9 +104,18 @@ python splitspeedconcatV2.py -i episode.mkv -s episode.srt -ds 1.5 -ss 3.5 -b --
 
 | flag | what it does |
 |---|---|
-| `-i, --input_file` | input video |
-| `-s, --subtitle_file` | external SRT (skip with `-emkv`) |
+| `-i, --input_file` | local input video **or** YouTube / `yt-dlp` URL |
+| `--url` | YouTube / `yt-dlp` video URL (alias for passing a URL to `-i`) |
+| `-s, --subtitle_file` | external SRT (skip with `-emkv`, or omit both for automatic audio speech detection) |
 | `-emkv, --extract_subs_mkv` | extract an embedded SRT or PGS track from the input MKV |
+| `--detect_speech` | detect speech vs. silence directly from audio (automatic when no `-s`/`-emkv` given) |
+| `--vocal_extract` | `auto` (default: extracts vocals with `Kim_Vocal_2` when music/SFX/noise is detected), `always`, or `never` |
+| `--speech_threshold` | neural VAD speech threshold `0..1` (default `0.35`; lower = more sensitive) |
+| `--min_silence` | minimum silence gap in seconds to speed up (default `0.90`) |
+| `--pad_start` / `--pad_end` | pre/post word safety padding in seconds (default `0.22` / `0.28`) |
+| `--yt_subs` | for YouTube URLs, download `.srt` subtitles via `yt-dlp` instead of audio detection |
+| `--yt_max_height` | cap downloaded YouTube video height (e.g. `1080`, `720`) |
+| `--keep_download` | keep the source video downloaded by `yt-dlp` |
 | `--subtitle_track N` | which subtitle stream to extract (0-indexed within subtitle streams, default 0) |
 | `--audio_track N` | which audio stream to keep (0-indexed within audio streams, default 0) |
 | `-ds, --dialogue_speed` | playback speed during subtitled segments (e.g. `1.5`) |
