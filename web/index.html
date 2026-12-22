@@ -316,19 +316,6 @@
   .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
   .path small { color: var(--dim); font-size: 12px; }
 
-  /* YouTube / URL card */
-  .url-row { display: flex; align-items: center; gap: 8px; }
-  .url-row input { flex: 1; min-width: 0; }
-  .backend-cfg {
-    margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line);
-    display: none;
-  }
-  .backend-cfg.show { display: block; }
-  .backend-cfg code {
-    font: 12px/1.4 ui-monospace, Menlo, monospace; background: var(--card-hi);
-    padding: 2px 6px; border-radius: 5px; user-select: all; -webkit-user-select: all;
-  }
-
   /* mobile layout */
   @media (max-width: 580px) {
     .speeds { grid-template-columns: 1fr; gap: 14px; }
@@ -366,34 +353,11 @@
   <input type="file" id="videoInput" style="display:none">
   <input type="file" id="srtInput" accept=".srt,.vtt,.txt" style="display:none">
 
-  <section class="card" id="ytCard">
-    <h2>YouTube / Video Link</h2>
-    <div class="url-row">
-      <input type="text" id="ytUrl" placeholder="Paste a YouTube link (https://youtu.be/…)" autocomplete="off" autocapitalize="off" spellcheck="false">
-      <button class="primary sm" id="ytFetchBtn" style="height:38px;padding:0 16px">Fetch</button>
-    </div>
-    <div class="note" id="ytHint">
-      Checking backend connection…
-    </div>
-    <div class="backend-cfg" id="backendCfg">
-      <div class="note" style="margin-top:0;margin-bottom:8px">
-        To download YouTube links privately from your phone, run <code>smart-speedup-web --tunnel</code> (or <code>python -m speedup_gui --web --tunnel</code>) on your computer and open the private tokenized URL it prints, or enter it below:
-      </div>
-      <div class="url-row" style="margin-bottom:8px">
-        <input type="text" id="backendUrlInput" placeholder="https://….trycloudflare.com" autocomplete="off" autocapitalize="off" spellcheck="false">
-      </div>
-      <div class="url-row">
-        <input type="password" id="backendTokenInput" placeholder="Access token (printed by --tunnel)" autocomplete="off" autocapitalize="off" spellcheck="false" style="width:100%;height:38px;border-radius:9px;border:1px solid var(--line);background:var(--card-hi);color:var(--text);font:inherit;padding:0 11px;outline:none">
-        <button class="sm" id="backendSaveBtn">Connect</button>
-      </div>
-    </div>
-  </section>
-
   <section class="card" id="drop">
     <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="var(--faint)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M2 9h20M7 4v5M12 4v5M17 4v5"/></svg>
-    <div class="big">Or choose a local movie / episode</div>
+    <div class="big">Choose or drop a movie or episode</div>
     <div class="sub">MKV, MP4, MOV, AVI, WebM… &nbsp;·&nbsp; <span style="color:var(--accent);font-weight:500">Tap to browse</span></div>
-    <div class="hint">Local files process 100% in your browser · lossless video copy · nothing uploaded</div>
+    <div class="hint">Processed 100% locally in your browser · lossless video copy · nothing uploaded</div>
   </section>
 
   <section class="card" id="file">
@@ -427,16 +391,6 @@
       <h2>Tracks</h2>
       <div class="row"><label>Audio</label><div class="grow"><select id="audio"></select></div></div>
       <div class="row"><label>Subtitles</label><div class="grow"><select id="subs"></select></div></div>
-      <div class="row" id="vocalRow" style="display:none">
-        <label>Vocals</label>
-        <div class="grow">
-          <select id="vocalExtract">
-            <option value="auto" selected>Auto (extract vocals if music/SFX detected)</option>
-            <option value="always">Always extract vocals (best for heavy music/SFX)</option>
-            <option value="never">Direct neural VAD (fastest, clean speech)</option>
-          </select>
-        </div>
-      </div>
       <div class="row" id="srtRow" style="display:none">
         <label></label>
         <div class="grow path" id="srtPath"><small>No .srt file chosen</small></div>
@@ -555,13 +509,7 @@ import {
 const $ = id => document.getElementById(id);
 
 const S = {
-  source: 'local',     // 'local' (browser WASM) | 'remote' (backend API)
-  apiBase: null,       // '' for same-origin backend, 'https://...' for remote tunnel, null = offline WASM only
-  apiToken: '',        // secret bearer token (required for --tunnel backends)
-  caps: null,          // backend capabilities { ytdlp, neural_vad, vocal_extract }
-  remoteVideoId: null, // opaque server videoId when source === 'remote'
-  activeRemoteJob: null,
-  file: null,          // browser File object when source === 'local'
+  file: null,          // browser File object
   info: null,          // probed metadata
   rawSrt: null,        // raw SRT text (extracted or external)
   displaySrt: null,    // cleaned display SRT
@@ -578,7 +526,7 @@ const S = {
   subCache: new Map(), // subTrackIdx -> rawSrt
   speechCache: new Map(), // audioTrackIdx -> chunks
   busy: false,
-  result: null,        // { file, url, downloadUrl, vttUrl, name, isMkv, isBlob }
+  result: null,        // { file, url, vttUrl, name, isMkv }
   previewUrl: null,
   previewVttUrl: null,
   previewFile: null,
@@ -594,13 +542,14 @@ function spawnWorker() {
   worker.onmessage = e => {
     const msg = e.data;
     if (msg.type === 'ready') {
-      S.wasmLabel = msg.mt
+      const b = $('engineBadge');
+      b.textContent = msg.mt
         ? `Local WASM · ${msg.threads} cores`
         : 'Local WASM · 1 core';
-      S.wasmTitle = msg.opfs
+      b.className = 'badge ok';
+      b.title = msg.opfs
         ? 'Streaming directly to disk (OPFS) — supports multi-GB files with low RAM'
         : 'Running 100% locally in browser memory';
-      updateEngineBadge();
       return;
     }
     if (msg.type === 'log') {
@@ -749,270 +698,12 @@ function tryPosterThumb(file, duration) {
   v.src = url;
 }
 
-function updateEngineBadge() {
-  const b = $('engineBadge');
-  if (S.caps && S.caps.backend) {
-    b.textContent = S.caps.ytdlp ? 'YouTube + Neural VAD' : 'Backend Ready';
-    b.className = 'badge ok';
-    b.title = `Connected to Smart Speedup backend (${S.apiBase || 'same origin'})`;
-  } else if (S.wasmLabel) {
-    b.textContent = S.wasmLabel;
-    b.className = 'badge ok';
-    b.title = S.wasmTitle || '';
-  }
-}
-
-function apiUrl(path) {
-  return (S.apiBase || '') + path;
-}
-
-function mediaUrl(path) {
-  const full = apiUrl(path);
-  // On cross-origin (GitHub Pages -> tunnel), HttpOnly same-origin cookie doesn't apply,
-  // so attach the bearer token to media/download URLs. On same-origin, HttpOnly cookie handles it.
-  if (S.apiBase && S.apiToken) {
-    const sep = full.includes('?') ? '&' : '?';
-    return `${full}${sep}token=${encodeURIComponent(S.apiToken)}`;
-  }
-  return full;
-}
-
-function apiFetch(path, opts = {}) {
-  const headers = new Headers(opts.headers || {});
-  if (S.apiToken) headers.set('Authorization', `Bearer ${S.apiToken}`);
-  return fetch(apiUrl(path), { cache: 'no-store', ...opts, headers });
-}
-
-async function probeBackend(base, token = '') {
-  const clean = (base || '').replace(/\/+$/, '');
-  const headers = {};
-  if (token) headers['Authorization'] = `Bearer ${token}`;
-  try {
-    const res = await fetch(clean + '/api/capabilities', { cache: 'no-store', headers });
-    if (res.status === 401) return { base: clean, unauthorized: true };
-    if (!res.ok) return null;
-    const ct = res.headers.get('content-type') || '';
-    if (!ct.includes('application/json')) return null;
-    const caps = await res.json();
-    if (!caps || !caps.backend) return null;
-    // On same-origin with token, set HttpOnly session cookie so <video>/<img>/download work seamlessly
-    if (clean === '' && token) {
-      await fetch('/api/auth', { method: 'POST', headers }).catch(() => {});
-    }
-    return { base: clean, caps, token };
-  } catch (_) {
-    return null;
-  }
-}
-
-function extractHashToken() {
-  const h = location.hash || '';
-  const m = h.match(/(?:^#|&)token=([^&]+)/);
-  if (!m) return '';
-  const tok = decodeURIComponent(m[1]);
-  // Immediately remove the secret token from the address bar / history
-  try {
-    const cleanUrl = location.pathname + location.search;
-    history.replaceState(null, '', cleanUrl);
-  } catch (_) {}
-  return tok;
-}
-
-async function initBackend() {
-  const params = new URLSearchParams(location.search);
-  const qApi = params.get('api');
-  const hashTok = extractHashToken();
-  const savedApi = localStorage.getItem('ss_api_base');
-  const savedTok = localStorage.getItem('ss_api_token') || '';
-  const token = hashTok || savedTok;
-  if (hashTok) localStorage.setItem('ss_api_token', hashTok);
-
-  const candidates = [];
-  if (qApi) candidates.push(qApi);
-  candidates.push(''); // same-origin (smart-speedup-web or direct trycloudflare.com)
-  if (savedApi && savedApi !== qApi) candidates.push(savedApi);
-
-  let sawUnauthorized = false;
-  for (const cand of candidates) {
-    const found = await probeBackend(cand, token);
-    if (found && found.unauthorized) {
-      sawUnauthorized = true;
-      continue;
-    }
-    if (found && found.caps) {
-      S.apiBase = found.base;
-      S.apiToken = found.token || '';
-      S.caps = found.caps;
-      if (found.base) localStorage.setItem('ss_api_base', found.base);
-      $('backendUrlInput').value = found.base;
-      $('backendTokenInput').value = S.apiToken;
-      $('backendCfg').classList.remove('show');
-      $('ytHint').textContent = found.caps.vocal_extract
-        ? 'Connected (authenticated) · downloads via yt-dlp with neural vocal extraction + Silero VAD (full original audio preserved).'
-        : 'Connected (authenticated) · downloads via yt-dlp on your backend.';
-      updateEngineBadge();
-      return;
-    }
-  }
-
-  S.apiBase = null;
-  S.apiToken = token;
-  S.caps = null;
-  $('backendUrlInput').value = qApi || savedApi || '';
-  $('backendTokenInput').value = token;
-  if (sawUnauthorized) {
-    $('backendCfg').classList.add('show');
-    $('ytHint').innerHTML = 'Access token required for this backend. Enter the token printed by <code>--tunnel</code> below.';
-  } else {
-    $('ytHint').innerHTML = 'YouTube links need a connected backend. <button class="link" id="toggleBackendBtn" style="font-size:12px">Connect backend…</button>';
-    $('toggleBackendBtn').onclick = () => $('backendCfg').classList.toggle('show');
-  }
-}
-
-async function pollRemoteJob(jobId, onProgress) {
-  S.activeRemoteJob = jobId;
-  let logSince = 0;
-  while (true) {
-    const res = await apiFetch(`/api/jobs/${jobId}?since=${logSince}`);
-    if (!res.ok) throw new Error(`Backend error (${res.status})`);
-    const st = await res.json();
-    if (st.log && st.log.length) {
-      logSince = st.log_total;
-      $('details').style.display = '';
-      $('log').textContent += st.log.join('\n') + '\n';
-      $('log').scrollTop = 1e9;
-    }
-    if (onProgress) onProgress(st);
-    if (st.status === 'done') {
-      S.activeRemoteJob = null;
-      return st;
-    }
-    if (st.status === 'cancelled') {
-      S.activeRemoteJob = null;
-      throw new Error('Cancelled');
-    }
-    if (st.status === 'error') {
-      S.activeRemoteJob = null;
-      throw new Error(st.error || 'Backend job failed');
-    }
-    await new Promise(r => setTimeout(r, 350));
-  }
-}
-
-async function fetchYoutubeUrl() {
-  const url = $('ytUrl').value.trim();
-  if (!url) return;
-  if (!/^https?:\/\//i.test(url)) {
-    toast('Enter a valid https:// YouTube or video URL.', 'bad');
-    return;
-  }
-  if (!S.caps || !S.caps.ytdlp) {
-    $('backendCfg').classList.add('show');
-    toast('Connect an authenticated Smart Speedup backend first to fetch YouTube URLs.', 'bad');
-    return;
-  }
-  if (S.busy) return;
-
-  S.busy = true;
-  $('toast').className = '';
-  clearResult();
-  $('log').textContent = '';
-  $('details').style.display = '';
-  $('ytFetchBtn').disabled = true;
-  $('fill').style.width = '0%';
-  $('progTitle').textContent = 'Downloading from YouTube…';
-  $('progInfo').textContent = 'Starting yt-dlp…';
-  $('bar').classList.add('running');
-  $('settings').classList.add('disabled');
-  updateButtons();
-
-  try {
-    const r = await apiFetch('/api/yt/fetch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, maxHeight: 1080 }),
-    });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.error || 'Failed to start download');
-
-    const done = await pollRemoteJob(data.jobId, st => {
-      $('progTitle').textContent = st.phase || 'Downloading…';
-      const pct = Math.round((st.progress || 0) * 100);
-      $('fill').style.width = `${pct}%`;
-      $('progInfo').textContent = pct > 0 ? `${pct}%` : '';
-    });
-
-    finishBusy();
-    $('ytFetchBtn').disabled = false;
-    loadRemoteVideoMeta(done.result);
-  } catch (e) {
-    finishBusy();
-    $('ytFetchBtn').disabled = false;
-    if (e.message !== 'Cancelled') {
-      showError(e);
-      $('details').open = true;
-    }
-  }
-}
-
-function loadRemoteVideoMeta(info) {
-  S.source = 'remote';
-  S.remoteVideoId = info.videoId;
-  S.file = null;
-  S.info = info;
-  S.subCache.clear();
-  S.speechCache.clear();
-  S.rawSrt = null;
-  S.displaySrt = null;
-  S.srtName = null;
-  S.chunks = null;
-
-  $('drop').style.display = 'none';
-  $('file').classList.add('show');
-  $('fname').textContent = info.name;
-  $('fmeta').textContent = `${fmt(info.duration)} · ${info.size} · ${Math.round(info.fps * 100) / 100} fps · ${fmtBytes(info.fileSize)}`;
-
-  const img = $('thumb');
-  if (info.thumbUrl) {
-    img.crossOrigin = 'anonymous';
-    img.src = mediaUrl(info.thumbUrl);
-    img.classList.add('show');
-    $('codecBadge').style.display = 'none';
-  } else {
-    img.classList.remove('show');
-    $('codecBadge').textContent = (info.videoCodec || 'VIDEO').toUpperCase();
-    $('codecBadge').style.display = '';
-  }
-
-  $('audio').innerHTML = info.audio
-    .map((a, i) => `<option value="${i}">${esc(a.label)}</option>`)
-    .join('');
-  $('audio').value = info.audioDefault;
-
-  $('subs').innerHTML =
-    info.subs.map((s, i) => `<option value="${i}">${esc(s.label)}</option>`).join('') +
-    `<option value="auto">Auto-detect speech (no subtitles)</option>` +
-    `<option value="ext">External .srt file…</option>`;
-  $('subs').value = info.subsDefault >= 0 ? info.subsDefault : 'auto';
-
-  setContainer(info.defIsPgs ? 'mkv' : 'mp4');
-  $('tlEnd').textContent = fmt(info.duration);
-  $('estOld').textContent = fmt(info.duration);
-  $('settings').classList.remove('disabled');
-  S.pstart = Math.round(info.duration * 0.25);
-  S.pickedPreview = false;
-  clampPreview();
-  subsChanged();
-}
-
 /* ── load video file ─────────────────────────────────────────────────────── */
 
 async function loadVideoFile(file) {
   if (!file || S.busy) return;
   $('toast').className = '';
   clearResult();
-  S.source = 'local';
-  S.remoteVideoId = null;
   S.subCache.clear();
   S.speechCache.clear();
   S.rawSrt = null;
@@ -1095,9 +786,7 @@ function subsChanged() {
   const val = $('subs').value;
   const ext = val === 'ext';
   const auto = val === 'auto';
-  const remoteVocal = auto && S.source === 'remote' && S.caps && S.caps.vocal_extract;
   $('srtRow').style.display = ext ? '' : 'none';
-  $('vocalRow').style.display = remoteVocal ? '' : 'none';
   $('burnRow').style.display = auto ? 'none' : '';
   $('speechNote').style.display = auto ? '' : 'none';
   if (auto) {
@@ -1106,12 +795,7 @@ function subsChanged() {
     S.displaySrt = null;
     $('pgsNote').style.display = 'none';
     updateContainerNote();
-    if (S.source === 'remote') {
-      analyzeRemote('auto');
-    } else {
-      $('speechNote').textContent = 'Audio-based speech/silence detection active (voice-band adaptive VAD, no subtitles needed).';
-      analyzeSpeech(Number($('audio').value));
-    }
+    analyzeSpeech(Number($('audio').value));
     return;
   }
   if (ext) {
@@ -1130,69 +814,10 @@ function subsChanged() {
       estimate();
       return;
     }
-    if (S.source === 'remote') analyzeRemote('ext');
-    else buildMapFromSrt(S.rawSrt, false);
+    buildMapFromSrt(S.rawSrt, false);
     return;
   }
-  if (S.source === 'remote') analyzeRemote('sub', Number(val));
-  else analyzeEmbedded(Number(val));
-}
-
-async function analyzeRemote(mode, subIdx = 0) {
-  const token = ++S.mapToken;
-  const audioIdx = Number($('audio').value);
-  const vocalExtract = $('vocalExtract').value;
-  S.chunks = null;
-  S.analyzing = true;
-  updateButtons();
-  drawTimeline();
-  estimate();
-  $('tlInfo').textContent = mode === 'auto' ? 'Analyzing speech & vocals…' : 'Reading subtitles…';
-
-  try {
-    const r = await apiFetch('/api/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        videoId: S.remoteVideoId,
-        mode,
-        audioTrack: audioIdx,
-        subTrack: subIdx,
-        vocalExtract,
-        srtText: mode === 'ext' ? S.rawSrt : null,
-      }),
-    });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.error || 'Analysis failed');
-
-    const done = await pollRemoteJob(data.jobId, st => {
-      if (token !== S.mapToken) return;
-      if (st.phase) $('tlInfo').textContent = st.phase;
-    });
-    if (token !== S.mapToken) return;
-
-    const res = done.result;
-    S.analyzing = false;
-    S.isPgs = !!res.pgs;
-    $('pgsNote').style.display = S.isPgs ? '' : 'none';
-    if (S.isPgs) setContainer('mkv');
-    else updateContainerNote();
-    if (mode === 'auto') {
-      $('speechNote').style.display = '';
-      $('speechNote').textContent = res.usedVocals
-        ? 'Extracted vocals for detection (ignoring music/SFX); final video keeps original full audio.'
-        : 'Detected speech directly with neural Silero VAD (clean audio); final video keeps original full audio.';
-    }
-    applyChunks(res.chunks);
-  } catch (e) {
-    if (token !== S.mapToken) return;
-    S.analyzing = false;
-    $('tlInfo').textContent = '';
-    if (e.message !== 'Cancelled') showError(e);
-    updateButtons();
-    drawTimeline();
-    estimate();
-  }
+  analyzeEmbedded(Number(val));
 }
 
 async function analyzeSpeech(audioIdx) {
@@ -1243,8 +868,7 @@ async function loadExternalSrt(file) {
   S.srtName = file.name;
   S.rawSrt = text;
   $('srtPath').textContent = file.name;
-  if (S.source === 'remote') analyzeRemote('ext');
-  else buildMapFromSrt(text, false);
+  buildMapFromSrt(text, false);
 }
 
 async function analyzeEmbedded(subIdx) {
@@ -1437,16 +1061,15 @@ function clampPreview() {
 /* ── run preview / full speedup ─────────────────────────────────────────── */
 
 function updateButtons() {
-  const hasVid = S.source === 'remote' ? !!S.remoteVideoId : !!S.file;
-  const ok = !!(hasVid && S.info && S.chunks && !S.busy);
+  const ok = !!(S.file && S.info && S.chunks && !S.busy);
   $('previewBtn').disabled = !ok;
   $('runBtn').disabled = !ok;
 }
 
 function clearResult() {
   if (S.result) {
-    if (S.result.isBlob && S.result.url) URL.revokeObjectURL(S.result.url);
-    if (S.result.isBlob && S.result.vttUrl) URL.revokeObjectURL(S.result.vttUrl);
+    if (S.result.url) URL.revokeObjectURL(S.result.url);
+    if (S.result.vttUrl) URL.revokeObjectURL(S.result.vttUrl);
     S.result = null;
   }
   $('resultCard').classList.remove('show');
@@ -1457,97 +1080,7 @@ function baseOutputName(preview, ext) {
   return preview ? `${stem} (Preview).${ext}` : `${stem} (Sped).${ext}`;
 }
 
-async function runRemoteJob(preview) {
-  if (!S.remoteVideoId || !S.chunks || S.busy) return;
-  S.busy = true;
-  $('toast').className = '';
-  $('log').textContent = '';
-  $('details').style.display = '';
-  $('fill').style.width = '0%';
-  $('progTitle').textContent = preview ? `Rendering preview from ${fmt(S.pstart)}` : 'Speeding up';
-  $('progInfo').textContent = 'Starting…';
-  $('bar').classList.add('running');
-  $('settings').classList.add('disabled');
-  updateButtons();
-
-  const ds = Number($('ds').value);
-  const ss = Number($('ss').value);
-  const val = $('subs').value;
-  const mode = val === 'auto' ? 'auto' : (val === 'ext' ? 'ext' : 'sub');
-  const burn = mode !== 'auto' && $('burn').checked;
-
-  try {
-    const r = await apiFetch('/api/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        videoId: S.remoteVideoId,
-        mode,
-        audioTrack: Number($('audio').value),
-        subTrack: mode === 'sub' ? Number(val) : 0,
-        vocalExtract: $('vocalExtract').value,
-        srtText: mode === 'ext' ? S.rawSrt : null,
-        burn,
-        ds,
-        ss,
-        container: preview ? 'mp4' : S.container,
-        preview,
-        start: S.pstart,
-        length: Number($('plen').value),
-      }),
-    });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.error || 'Failed to start job');
-
-    const done = await pollRemoteJob(data.jobId, st => {
-      const pct = Math.round((st.progress || 0) * 100);
-      $('fill').style.width = `${pct}%`;
-      if (pct > 0) {
-        $('progInfo').textContent = `${pct}%` + (st.eta != null && st.eta > 1 ? ` · ${fmt(st.eta)} left` : '');
-      }
-    });
-
-    finishBusy();
-    const res = done.result;
-    const took = done.elapsed < 10 ? `${done.elapsed.toFixed(1)}s` : fmt(done.elapsed);
-    const streamUrl = mediaUrl(res.url);
-    const dlUrl = mediaUrl(res.downloadUrl);
-    const vttUrl = res.vttUrl ? mediaUrl(res.vttUrl) : null;
-
-    if (preview) {
-      const len = Number($('plen').value);
-      openPlayer(
-        streamUrl,
-        vttUrl,
-        null,
-        `Preview · ${fmt(S.pstart)}–${fmt(S.pstart + len)} at ${ds}× / ${ss}× · ${took} · ${fmtBytes(res.fileSize)}`,
-        dlUrl,
-        res.outputName
-      );
-    } else {
-      clearResult();
-      S.result = { file: null, url: streamUrl, downloadUrl: dlUrl, vttUrl, name: res.outputName, isMkv: res.isMkv, isBlob: false };
-      $('resTitle').textContent = `Done in ${took}`;
-      $('resMeta').textContent = `${res.outputName} · ${fmtBytes(res.fileSize)}`;
-      $('resDownloadBtn').href = dlUrl;
-      $('resDownloadBtn').download = res.outputName;
-      $('resWatchBtn').style.display = res.isMkv ? 'none' : '';
-      $('resShareBtn').style.display = 'none';
-      $('resultCard').classList.add('show');
-      $('resultCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      toast(`Finished in ${took} (${fmtBytes(res.fileSize)})`);
-    }
-  } catch (e) {
-    finishBusy();
-    if (e.message !== 'Cancelled') {
-      showError(e);
-      $('details').open = true;
-    }
-  }
-}
-
 async function runJob(preview) {
-  if (S.source === 'remote') return runRemoteJob(preview);
   if (!S.file || !S.chunks || S.busy) return;
   S.busy = true;
   $('toast').className = '';
@@ -1649,7 +1182,7 @@ async function runJob(preview) {
       const vttUrl = vttText
         ? URL.createObjectURL(new Blob([vttText], { type: 'text/vtt; charset=utf-8' }))
         : null;
-      S.result = { file: res.file, url, downloadUrl: url, vttUrl, name: res.outputName, isMkv: res.isMkv, isBlob: true };
+      S.result = { file: res.file, url, vttUrl, name: res.outputName, isMkv: res.isMkv };
 
       $('resTitle').textContent = `Done in ${took}`;
       $('resMeta').textContent = `${res.outputName} · ${fmtBytes(res.file.size)}`;
@@ -1679,13 +1212,6 @@ function finishBusy() {
 
 function cancelJob() {
   if (!S.busy) return;
-  if (S.activeRemoteJob) {
-    apiFetch(`/api/jobs/${S.activeRemoteJob}/cancel`, { method: 'POST' }).catch(() => {});
-    S.activeRemoteJob = null;
-    finishBusy();
-    toast('Cancelled.', 'bad');
-    return;
-  }
   for (const [, p] of pending) p.reject(new Error('Cancelled'));
   pending.clear();
   spawnWorker();
@@ -1697,17 +1223,16 @@ function cancelJob() {
 
 let activePlayerFile = null;
 
-function openPlayer(url, vttUrl, file, info, downloadUrl, downloadName) {
+function openPlayer(url, vttUrl, file, info) {
   activePlayerFile = file;
   $('playerInfo').textContent = info;
   $('playWarn').classList.remove('show');
-  $('playerDownload').href = downloadUrl || url;
-  $('playerDownload').download = downloadName || (file ? file.name : 'output.mp4');
+  $('playerDownload').href = url;
+  $('playerDownload').download = file.name;
   $('playerShare').style.display = canShareFile(file) ? '' : 'none';
 
   const v = $('video');
   v.innerHTML = '';
-  v.crossOrigin = 'anonymous';
   v.src = url;
   if (vttUrl) {
     const tr = document.createElement('track');
@@ -1735,45 +1260,6 @@ function closePlayer() {
 
 /* ── wiring ─────────────────────────────────────────────────────────────── */
 
-$('ytFetchBtn').onclick = fetchYoutubeUrl;
-$('ytUrl').onkeydown = e => { if (e.key === 'Enter') fetchYoutubeUrl(); };
-$('backendSaveBtn').onclick = async () => {
-  const raw = $('backendUrlInput').value.trim().replace(/\/+$/, '');
-  const tok = $('backendTokenInput').value.trim();
-  if (!raw && !tok) {
-    localStorage.removeItem('ss_api_base');
-    localStorage.removeItem('ss_api_token');
-    S.apiBase = null;
-    S.apiToken = '';
-    S.caps = null;
-    updateEngineBadge();
-    toast('Disconnected backend.');
-    return;
-  }
-  $('backendSaveBtn').disabled = true;
-  $('backendSaveBtn').textContent = 'Checking…';
-  const found = await probeBackend(raw, tok);
-  $('backendSaveBtn').disabled = false;
-  $('backendSaveBtn').textContent = 'Connect';
-  if (!found) {
-    toast(`Could not reach Smart Speedup backend at ${raw || 'this origin'}`, 'bad');
-    return;
-  }
-  if (found.unauthorized) {
-    toast('Invalid access token (401 Unauthorized). Check the token printed by --tunnel.', 'bad');
-    return;
-  }
-  S.apiBase = found.base;
-  S.apiToken = tok;
-  S.caps = found.caps;
-  if (found.base) localStorage.setItem('ss_api_base', found.base);
-  if (tok) localStorage.setItem('ss_api_token', tok);
-  $('backendCfg').classList.remove('show');
-  $('ytHint').textContent = 'Connected (authenticated) · downloads via yt-dlp with neural vocal extraction + Silero VAD (full original audio preserved).';
-  updateEngineBadge();
-  toast('Backend connected! Paste a YouTube link above.');
-};
-
 $('drop').onclick = () => $('videoInput').click();
 $('changeVideoBtn').onclick = () => $('videoInput').click();
 $('videoInput').onchange = e => {
@@ -1794,13 +1280,7 @@ $('subs').onchange = () => {
   subsChanged();
 };
 $('audio').onchange = () => {
-  if ($('subs').value === 'auto') {
-    if (S.source === 'remote') analyzeRemote('auto');
-    else analyzeSpeech(Number($('audio').value));
-  }
-};
-$('vocalExtract').onchange = () => {
-  if ($('subs').value === 'auto' && S.source === 'remote') analyzeRemote('auto');
+  if ($('subs').value === 'auto') analyzeSpeech(Number($('audio').value));
 };
 $('burn').onchange = updateContainerNote;
 $('ds').oninput = $('ss').oninput = sliders;
@@ -1823,7 +1303,7 @@ $('toastClose').onclick = () => { $('toast').className = ''; };
 
 $('resWatchBtn').onclick = () => {
   if (!S.result) return;
-  openPlayer(S.result.url, S.result.vttUrl, S.result.file, S.result.name, S.result.downloadUrl, S.result.name);
+  openPlayer(S.result.url, S.result.vttUrl, S.result.file, S.result.name);
 };
 $('resShareBtn').onclick = () => S.result && shareFile(S.result.file);
 $('playerShare').onclick = () => activePlayerFile && shareFile(activePlayerFile);
@@ -1858,7 +1338,6 @@ window.addEventListener('resize', drawTimeline);
 
 sliders();
 spawnWorker();
-initBackend();
 </script>
 </body>
 </html>

@@ -36,13 +36,12 @@ The `web/` directory is a standalone browser-native version of the same C engine
 - **Same lossless speed & O(1) RAM**: Uses WebAssembly SIMD + pthreads (multi-core via `coi-serviceworker.js` on static HTTPS hosts), streams input via `FileReaderSync` (`File.slice`), and streams output directly to disk via OPFS (`FileSystemSyncAccessHandle`) — handles multi-GB movies right on a phone without uploading anything.
 - **Mobile-first UI**: Touch-friendly dialogue timeline, live runtime estimate, inline preview with synced WebVTT subtitles, and Download + native Share (`Save to Files` / open in VLC or Infuse).
 
-Host `web/` on any static host (a GitHub Pages workflow is included at `.github/workflows/pages.yml`), or run it with the built-in backend (adds YouTube URL downloading via `yt-dlp` and CoreML `Kim_Vocal_2` vocal extraction + Silero VAD right in your phone browser):
+Host `web/` on any static host (a GitHub Pages workflow is included at `.github/workflows/pages.yml`), or serve it locally:
 
 ```sh
-smart-speedup-web            # local + Wi-Fi LAN
-smart-speedup-web --tunnel   # public HTTPS link via Cloudflare Quick Tunnel (works on 5G/remotely)
+smart-speedup-web
 # or from a checkout:
-python -m speedup_gui --web --tunnel
+python -m speedup_gui --web
 ```
 
 To rebuild the WebAssembly binaries from source (requires Emscripten):
