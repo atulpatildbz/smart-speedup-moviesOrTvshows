@@ -15,6 +15,8 @@ Usage:
 
 import argparse
 import functools
+import hmac
+import http.cookies
 import json
 import os
 import re
@@ -91,15 +93,46 @@ def _pick_default(lst, ok=lambda s: True):
 class BackendState:
     """Isolated session/job manager storing all temp media inside `workdir`."""
 
-    def __init__(self, workdir):
+    MAX_VIDEOS = 3
+
+    def __init__(self, workdir, auth_token=None):
         self.workdir = workdir
+        self.auth_token = auth_token or None
         self._lock = threading.Lock()
         self.videos = {}     # video_id -> dict(path, name, info, ...)
+        self.video_order = []  # FIFO for bounded disk cleanup
         self.media = {}      # media_id -> (path, ctype, download_name)
         self.jobs = {}       # job_id -> dict(...)
         self.speech_cache = {}  # (video_id, audio_track, vocal_extract) -> (chunks, used_vocals, reason)
         self.sub_cache = {}     # (video_id, sub_track) -> (chunks, is_pgs, cached_srt_path)
         self._caps = self._probe_capabilities()
+
+    def check_token(self, candidate):
+        if not self.auth_token:
+            return True
+        if not candidate or not isinstance(candidate, str):
+            return False
+        return hmac.compare_digest(candidate, self.auth_token)
+
+    def _evict_old_videos(self):
+        while len(self.video_order) > self.MAX_VIDEOS:
+            old_vid = self.video_order.pop(0)
+            old = self.videos.pop(old_vid, None)
+            if old:
+                p = old.get('path')
+                if p and p.startswith(self.workdir):
+                    parent = os.path.dirname(p)
+                    if parent != self.workdir and os.path.basename(parent).startswith('yt_'):
+                        shutil.rmtree(parent, ignore_errors=True)
+                    else:
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+            for k in [k for k in self.speech_cache if k[0] == old_vid]:
+                self.speech_cache.pop(k, None)
+            for k in [k for k in self.sub_cache if k[0] == old_vid]:
+                self.sub_cache.pop(k, None)
 
     def _probe_capabilities(self):
         has_yt = False
@@ -268,6 +301,8 @@ class BackendState:
         }
         with self._lock:
             self.videos[vid] = {'path': path, 'meta': meta}
+            self.video_order.append(vid)
+            self._evict_old_videos()
         return meta
 
     # ── Job starters ────────────────────────────────────────────────────
@@ -569,8 +604,32 @@ class SmartSpeedupHandler(SimpleHTTPRequestHandler):
     def _cors_headers(self):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Filename')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Filename, Authorization')
         self.send_header('Cross-Origin-Resource-Policy', 'cross-origin')
+
+    def _extract_token(self, parsed_url):
+        auth = self.headers.get('Authorization', '')
+        if auth.lower().startswith('bearer '):
+            return auth[7:].strip()
+        qs = urllib.parse.parse_qs(parsed_url.query)
+        if 'token' in qs and qs['token']:
+            return qs['token'][0]
+        raw_cookie = self.headers.get('Cookie', '')
+        if raw_cookie:
+            c = http.cookies.SimpleCookie()
+            try:
+                c.load(raw_cookie)
+                if 'ss_token' in c:
+                    return c['ss_token'].value
+            except Exception:
+                pass
+        return ''
+
+    def _require_auth(self, parsed_url):
+        if self.state.check_token(self._extract_token(parsed_url)):
+            return True
+        self._send_json({'error': 'Unauthorized: valid access token required.', 'auth_required': True}, 401)
+        return False
 
     def end_headers(self):
         if self.path.startswith('/api/'):
@@ -604,8 +663,14 @@ class SmartSpeedupHandler(SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
 
+        if p.startswith('/api/'):
+            if not self._require_auth(parsed):
+                return
+
         if p == '/api/capabilities':
-            return self._send_json(self.state.capabilities())
+            caps = self.state.capabilities()
+            caps['auth_enabled'] = bool(self.state.auth_token)
+            return self._send_json(caps)
 
         if p.startswith('/api/jobs/'):
             jid = p[len('/api/jobs/'):].strip('/')
@@ -627,7 +692,26 @@ class SmartSpeedupHandler(SimpleHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
+        if p.startswith('/api/'):
+            if not self._require_auth(parsed):
+                return
         try:
+            if p == '/api/auth':
+                # Validated by _require_auth; set HttpOnly session cookie for same-origin media/downloads
+                tok = self._extract_token(parsed)
+                body = json.dumps({'ok': True}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                if tok:
+                    proto = self.headers.get('X-Forwarded-Proto', '')
+                    sec = '; Secure' if proto == 'https' else ''
+                    self.send_header('Set-Cookie', f'ss_token={tok}; Path=/; HttpOnly; SameSite=Lax{sec}')
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             if p == '/api/yt/fetch':
                 body = self._read_json()
                 jid = self.state.start_yt_fetch(
@@ -773,15 +857,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description='Serve Smart Speedup web app + optional yt-dlp / neural vocal-VAD backend.'
     )
-    parser.add_argument('--host', default='0.0.0.0', help='Bind address (default 0.0.0.0)')
+    parser.add_argument('--host', default='127.0.0.1', help='Bind address (default 127.0.0.1; use 0.0.0.0 for LAN)')
     parser.add_argument('--port', type=int, default=8765, help='Port (default 8765)')
-    parser.add_argument('--tunnel', action='store_true', help='Expose over a public HTTPS Cloudflare Quick Tunnel for phone/remote access')
+    parser.add_argument('--tunnel', action='store_true', help='Expose over a token-protected HTTPS Cloudflare Quick Tunnel for phone/remote access')
+    parser.add_argument('--token', default=None, help='Require this secret access token for all /api/* calls (auto-generated when --tunnel is set)')
     parser.add_argument('--no-open', action='store_true', help='Do not auto-open browser')
     args = parser.parse_args(argv)
 
+    auth_token = args.token
+    if args.tunnel and not auth_token:
+        auth_token = secrets.token_urlsafe(24)
+
     web_dir = _find_web_dir()
     workdir = tempfile.mkdtemp(prefix='ssweb_')
-    state = BackendState(workdir)
+    state = BackendState(workdir, auth_token=auth_token)
     handler = functools.partial(SmartSpeedupHandler, directory=web_dir, state=state)
     server = ThreadingHTTPServer((args.host, args.port), handler)
 
@@ -790,16 +879,21 @@ def main(argv=None):
     caps = state.capabilities()
 
     print(f'Smart Speedup Web Server ({web_dir})', flush=True)
-    print(f'  Features: yt-dlp={caps["ytdlp"]} | neural_vad+vocals={caps["vocal_extract"]}', flush=True)
-    print(f'  Local:    {local_url}', flush=True)
+    print(f'  Features: yt-dlp={caps["ytdlp"]} | neural_vad+vocals={caps["vocal_extract"]} | auth={"REQUIRED" if auth_token else "off (local only)"}', flush=True)
+    if auth_token:
+        print(f'  Token:    {auth_token}', flush=True)
+        print(f'  Local:    {local_url}#token={auth_token}', flush=True)
+    else:
+        print(f'  Local:    {local_url}', flush=True)
     if lan_ip:
-        print(f'  LAN:      http://{lan_ip}:{args.port}/', flush=True)
+        suffix = f'#token={auth_token}' if auth_token else ''
+        print(f'  LAN:      http://{lan_ip}:{args.port}/{suffix}', flush=True)
 
     tunnel_proc = None
     if args.tunnel:
         tunnel_proc, pub_url = _start_cloudflared(args.port)
-        gh_url = f'https://atulpatildbz.github.io/smart-speedup-moviesOrTvshows/?api={urllib.parse.quote(pub_url, safe="")}'
-        print(f'  Public:   {pub_url}/', flush=True)
+        gh_url = f'https://atulpatildbz.github.io/smart-speedup-moviesOrTvshows/?api={urllib.parse.quote(pub_url, safe="")}#token={auth_token}'
+        print(f'  Public:   {pub_url}/#token={auth_token}', flush=True)
         print(f'  GH Pages: {gh_url}', flush=True)
 
     print('Press Ctrl+C to stop.', flush=True)

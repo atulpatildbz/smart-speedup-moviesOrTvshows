@@ -377,10 +377,13 @@
     </div>
     <div class="backend-cfg" id="backendCfg">
       <div class="note" style="margin-top:0;margin-bottom:8px">
-        To download YouTube links from your phone, run <code>smart-speedup-web --tunnel</code> (or <code>python -m speedup_gui --web --tunnel</code>) on your computer and paste the HTTPS URL here:
+        To download YouTube links privately from your phone, run <code>smart-speedup-web --tunnel</code> (or <code>python -m speedup_gui --web --tunnel</code>) on your computer and open the private tokenized URL it prints, or enter it below:
+      </div>
+      <div class="url-row" style="margin-bottom:8px">
+        <input type="text" id="backendUrlInput" placeholder="https://….trycloudflare.com" autocomplete="off" autocapitalize="off" spellcheck="false">
       </div>
       <div class="url-row">
-        <input type="text" id="backendUrlInput" placeholder="https://….trycloudflare.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input type="password" id="backendTokenInput" placeholder="Access token (printed by --tunnel)" autocomplete="off" autocapitalize="off" spellcheck="false" style="width:100%;height:38px;border-radius:9px;border:1px solid var(--line);background:var(--card-hi);color:var(--text);font:inherit;padding:0 11px;outline:none">
         <button class="sm" id="backendSaveBtn">Connect</button>
       </div>
     </div>
@@ -554,6 +557,7 @@ const $ = id => document.getElementById(id);
 const S = {
   source: 'local',     // 'local' (browser WASM) | 'remote' (backend API)
   apiBase: null,       // '' for same-origin backend, 'https://...' for remote tunnel, null = offline WASM only
+  apiToken: '',        // secret bearer token (required for --tunnel backends)
   caps: null,          // backend capabilities { ytdlp, neural_vad, vocal_extract }
   remoteVideoId: null, // opaque server videoId when source === 'remote'
   activeRemoteJob: null,
@@ -762,59 +766,114 @@ function apiUrl(path) {
   return (S.apiBase || '') + path;
 }
 
-async function probeBackend(base) {
+function mediaUrl(path) {
+  const full = apiUrl(path);
+  // On cross-origin (GitHub Pages -> tunnel), HttpOnly same-origin cookie doesn't apply,
+  // so attach the bearer token to media/download URLs. On same-origin, HttpOnly cookie handles it.
+  if (S.apiBase && S.apiToken) {
+    const sep = full.includes('?') ? '&' : '?';
+    return `${full}${sep}token=${encodeURIComponent(S.apiToken)}`;
+  }
+  return full;
+}
+
+function apiFetch(path, opts = {}) {
+  const headers = new Headers(opts.headers || {});
+  if (S.apiToken) headers.set('Authorization', `Bearer ${S.apiToken}`);
+  return fetch(apiUrl(path), { cache: 'no-store', ...opts, headers });
+}
+
+async function probeBackend(base, token = '') {
   const clean = (base || '').replace(/\/+$/, '');
+  const headers = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
   try {
-    const res = await fetch(clean + '/api/capabilities', { cache: 'no-store' });
+    const res = await fetch(clean + '/api/capabilities', { cache: 'no-store', headers });
+    if (res.status === 401) return { base: clean, unauthorized: true };
     if (!res.ok) return null;
     const ct = res.headers.get('content-type') || '';
     if (!ct.includes('application/json')) return null;
     const caps = await res.json();
     if (!caps || !caps.backend) return null;
-    return { base: clean, caps };
+    // On same-origin with token, set HttpOnly session cookie so <video>/<img>/download work seamlessly
+    if (clean === '' && token) {
+      await fetch('/api/auth', { method: 'POST', headers }).catch(() => {});
+    }
+    return { base: clean, caps, token };
   } catch (_) {
     return null;
   }
 }
 
+function extractHashToken() {
+  const h = location.hash || '';
+  const m = h.match(/(?:^#|&)token=([^&]+)/);
+  if (!m) return '';
+  const tok = decodeURIComponent(m[1]);
+  // Immediately remove the secret token from the address bar / history
+  try {
+    const cleanUrl = location.pathname + location.search;
+    history.replaceState(null, '', cleanUrl);
+  } catch (_) {}
+  return tok;
+}
+
 async function initBackend() {
   const params = new URLSearchParams(location.search);
   const qApi = params.get('api');
+  const hashTok = extractHashToken();
   const savedApi = localStorage.getItem('ss_api_base');
+  const savedTok = localStorage.getItem('ss_api_token') || '';
+  const token = hashTok || savedTok;
+  if (hashTok) localStorage.setItem('ss_api_token', hashTok);
 
   const candidates = [];
   if (qApi) candidates.push(qApi);
   candidates.push(''); // same-origin (smart-speedup-web or direct trycloudflare.com)
   if (savedApi && savedApi !== qApi) candidates.push(savedApi);
 
+  let sawUnauthorized = false;
   for (const cand of candidates) {
-    const found = await probeBackend(cand);
-    if (found) {
+    const found = await probeBackend(cand, token);
+    if (found && found.unauthorized) {
+      sawUnauthorized = true;
+      continue;
+    }
+    if (found && found.caps) {
       S.apiBase = found.base;
+      S.apiToken = found.token || '';
       S.caps = found.caps;
       if (found.base) localStorage.setItem('ss_api_base', found.base);
       $('backendUrlInput').value = found.base;
+      $('backendTokenInput').value = S.apiToken;
       $('backendCfg').classList.remove('show');
       $('ytHint').textContent = found.caps.vocal_extract
-        ? 'Connected · downloads via yt-dlp with neural vocal extraction + Silero VAD (full original audio preserved).'
-        : 'Connected · downloads via yt-dlp on your backend.';
+        ? 'Connected (authenticated) · downloads via yt-dlp with neural vocal extraction + Silero VAD (full original audio preserved).'
+        : 'Connected (authenticated) · downloads via yt-dlp on your backend.';
       updateEngineBadge();
       return;
     }
   }
 
   S.apiBase = null;
+  S.apiToken = token;
   S.caps = null;
   $('backendUrlInput').value = qApi || savedApi || '';
-  $('ytHint').innerHTML = 'YouTube links need a connected backend. <button class="link" id="toggleBackendBtn" style="font-size:12px">Connect backend…</button>';
-  $('toggleBackendBtn').onclick = () => $('backendCfg').classList.toggle('show');
+  $('backendTokenInput').value = token;
+  if (sawUnauthorized) {
+    $('backendCfg').classList.add('show');
+    $('ytHint').innerHTML = 'Access token required for this backend. Enter the token printed by <code>--tunnel</code> below.';
+  } else {
+    $('ytHint').innerHTML = 'YouTube links need a connected backend. <button class="link" id="toggleBackendBtn" style="font-size:12px">Connect backend…</button>';
+    $('toggleBackendBtn').onclick = () => $('backendCfg').classList.toggle('show');
+  }
 }
 
 async function pollRemoteJob(jobId, onProgress) {
   S.activeRemoteJob = jobId;
   let logSince = 0;
   while (true) {
-    const res = await fetch(apiUrl(`/api/jobs/${jobId}?since=${logSince}`), { cache: 'no-store' });
+    const res = await apiFetch(`/api/jobs/${jobId}?since=${logSince}`);
     if (!res.ok) throw new Error(`Backend error (${res.status})`);
     const st = await res.json();
     if (st.log && st.log.length) {
@@ -849,7 +908,7 @@ async function fetchYoutubeUrl() {
   }
   if (!S.caps || !S.caps.ytdlp) {
     $('backendCfg').classList.add('show');
-    toast('Connect a Smart Speedup backend first to fetch YouTube URLs.', 'bad');
+    toast('Connect an authenticated Smart Speedup backend first to fetch YouTube URLs.', 'bad');
     return;
   }
   if (S.busy) return;
@@ -868,7 +927,7 @@ async function fetchYoutubeUrl() {
   updateButtons();
 
   try {
-    const r = await fetch(apiUrl('/api/yt/fetch'), {
+    const r = await apiFetch('/api/yt/fetch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url, maxHeight: 1080 }),
@@ -916,7 +975,7 @@ function loadRemoteVideoMeta(info) {
   const img = $('thumb');
   if (info.thumbUrl) {
     img.crossOrigin = 'anonymous';
-    img.src = apiUrl(info.thumbUrl);
+    img.src = mediaUrl(info.thumbUrl);
     img.classList.add('show');
     $('codecBadge').style.display = 'none';
   } else {
@@ -1091,7 +1150,7 @@ async function analyzeRemote(mode, subIdx = 0) {
   $('tlInfo').textContent = mode === 'auto' ? 'Analyzing speech & vocals…' : 'Reading subtitles…';
 
   try {
-    const r = await fetch(apiUrl('/api/analyze'), {
+    const r = await apiFetch('/api/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1418,7 +1477,7 @@ async function runRemoteJob(preview) {
   const burn = mode !== 'auto' && $('burn').checked;
 
   try {
-    const r = await fetch(apiUrl('/api/run'), {
+    const r = await apiFetch('/api/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1451,9 +1510,9 @@ async function runRemoteJob(preview) {
     finishBusy();
     const res = done.result;
     const took = done.elapsed < 10 ? `${done.elapsed.toFixed(1)}s` : fmt(done.elapsed);
-    const streamUrl = apiUrl(res.url);
-    const dlUrl = apiUrl(res.downloadUrl);
-    const vttUrl = res.vttUrl ? apiUrl(res.vttUrl) : null;
+    const streamUrl = mediaUrl(res.url);
+    const dlUrl = mediaUrl(res.downloadUrl);
+    const vttUrl = res.vttUrl ? mediaUrl(res.vttUrl) : null;
 
     if (preview) {
       const len = Number($('plen').value);
@@ -1621,7 +1680,7 @@ function finishBusy() {
 function cancelJob() {
   if (!S.busy) return;
   if (S.activeRemoteJob) {
-    fetch(apiUrl(`/api/jobs/${S.activeRemoteJob}/cancel`), { method: 'POST' }).catch(() => {});
+    apiFetch(`/api/jobs/${S.activeRemoteJob}/cancel`, { method: 'POST' }).catch(() => {});
     S.activeRemoteJob = null;
     finishBusy();
     toast('Cancelled.', 'bad');
@@ -1680,9 +1739,12 @@ $('ytFetchBtn').onclick = fetchYoutubeUrl;
 $('ytUrl').onkeydown = e => { if (e.key === 'Enter') fetchYoutubeUrl(); };
 $('backendSaveBtn').onclick = async () => {
   const raw = $('backendUrlInput').value.trim().replace(/\/+$/, '');
-  if (!raw) {
+  const tok = $('backendTokenInput').value.trim();
+  if (!raw && !tok) {
     localStorage.removeItem('ss_api_base');
+    localStorage.removeItem('ss_api_token');
     S.apiBase = null;
+    S.apiToken = '';
     S.caps = null;
     updateEngineBadge();
     toast('Disconnected backend.');
@@ -1690,18 +1752,24 @@ $('backendSaveBtn').onclick = async () => {
   }
   $('backendSaveBtn').disabled = true;
   $('backendSaveBtn').textContent = 'Checking…';
-  const found = await probeBackend(raw);
+  const found = await probeBackend(raw, tok);
   $('backendSaveBtn').disabled = false;
   $('backendSaveBtn').textContent = 'Connect';
   if (!found) {
-    toast(`Could not reach Smart Speedup backend at ${raw}`, 'bad');
+    toast(`Could not reach Smart Speedup backend at ${raw || 'this origin'}`, 'bad');
+    return;
+  }
+  if (found.unauthorized) {
+    toast('Invalid access token (401 Unauthorized). Check the token printed by --tunnel.', 'bad');
     return;
   }
   S.apiBase = found.base;
+  S.apiToken = tok;
   S.caps = found.caps;
-  localStorage.setItem('ss_api_base', found.base);
+  if (found.base) localStorage.setItem('ss_api_base', found.base);
+  if (tok) localStorage.setItem('ss_api_token', tok);
   $('backendCfg').classList.remove('show');
-  $('ytHint').textContent = 'Connected · downloads via yt-dlp with neural vocal extraction + Silero VAD (full original audio preserved).';
+  $('ytHint').textContent = 'Connected (authenticated) · downloads via yt-dlp with neural vocal extraction + Silero VAD (full original audio preserved).';
   updateEngineBadge();
   toast('Backend connected! Paste a YouTube link above.');
 };
