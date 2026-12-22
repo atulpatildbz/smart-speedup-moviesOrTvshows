@@ -9,6 +9,10 @@ self.addEventListener('activate', event => event.waitUntil(self.clients.claim())
 self.addEventListener('fetch', event => {
   const req = event.request;
   if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
+  const url = new URL(req.url);
+  // Only rewrite same-origin responses; let cross-origin API/media requests pass straight through
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
   event.respondWith(
     fetch(req)
       .then(res => {
