@@ -1,0 +1,9 @@
+{
+  "name": "Smart Speedup",
+  "short_name": "Smart Speedup",
+  "description": "Speed up silent parts of movies and TV shows faster than dialogue — directly in your browser.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#151518",
+  "theme_color": "#151518"
+}

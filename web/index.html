@@ -1,0 +1,1277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#151518">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="./manifest.json">
+<title>Smart Speedup</title>
+<script>
+  // Auto-enable Cross-Origin Isolation (COOP/COEP) via Service Worker on static hosts
+  // (e.g. GitHub Pages) so WebAssembly pthreads run multi-core on desktop and mobile.
+  (function () {
+    if (window.crossOriginIsolated) return;
+    if (!('serviceWorker' in navigator)) return;
+    if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') return;
+    const key = 'ss_coi_reloaded';
+    navigator.serviceWorker.register('./coi-serviceworker.js').then(reg => {
+      const reloadOnce = () => {
+        if (!sessionStorage.getItem(key)) {
+          sessionStorage.setItem(key, '1');
+          location.reload();
+        }
+      };
+      if (reg.active && !navigator.serviceWorker.controller) {
+        reloadOnce();
+      } else {
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'activated' && !window.crossOriginIsolated) reloadOnce();
+          });
+        });
+      }
+    }).catch(() => {});
+  })();
+</script>
+<style>
+  :root {
+    --bg: #151518;
+    --card: #1f1f24;
+    --card-hi: #26262c;
+    --line: rgba(255, 255, 255, .08);
+    --text: #f2f2f5;
+    --dim: #9a9aa6;
+    --faint: #5d5d68;
+    --accent: #8b7bff;
+    --accent-2: #ff6fa8;
+    --grad: linear-gradient(135deg, var(--accent), var(--accent-2));
+    --ok: #4ad295;
+    --bad: #ff6b6b;
+    --warn: #f5b14c;
+    --radius: 14px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f2f2f6;
+      --card: #ffffff;
+      --card-hi: #f4f4f8;
+      --line: rgba(0, 0, 0, .08);
+      --text: #1c1c22;
+      --dim: #6c6c78;
+      --faint: #b0b0ba;
+      --accent: #6b57ff;
+      --accent-2: #f2508f;
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  main {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: max(18px, env(safe-area-inset-top)) 16px calc(120px + env(safe-area-inset-bottom));
+  }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 10px; background: var(--grad); flex: none;
+    display: grid; place-items: center; box-shadow: 0 6px 18px -6px var(--accent);
+  }
+  header .title-wrap { flex: 1; min-width: 0; }
+  h1 { font-size: 20px; font-weight: 700; letter-spacing: -.02em; margin: 0; }
+  .sub { color: var(--dim); font-size: 13px; margin-top: 2px; }
+  .badge {
+    font-size: 11px; font-weight: 600; color: var(--dim);
+    background: var(--card); border: 1px solid var(--line);
+    padding: 4px 9px; border-radius: 99px; white-space: nowrap; flex: none;
+  }
+  .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 30%, transparent); }
+
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 15px 16px; margin-bottom: 10px;
+  }
+  .card h2 {
+    font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--dim); margin: 0 0 12px;
+  }
+  .disabled { opacity: .4; pointer-events: none; transition: opacity .2s; }
+
+  /* drop / file card */
+  #drop {
+    border: 1.5px dashed var(--faint); background: transparent; text-align: center;
+    padding: 36px 18px; transition: border-color .15s, background .15s; cursor: pointer;
+  }
+  #drop:hover, #drop.over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  #drop .big { font-size: 16px; font-weight: 600; margin: 10px 0 4px; }
+  #drop .hint { color: var(--dim); font-size: 12px; margin-top: 8px; }
+
+  #file { display: none; gap: 14px; align-items: center; }
+  #file.show { display: flex; }
+  .thumb-box {
+    width: 112px; aspect-ratio: 16/9; border-radius: 9px; flex: none; overflow: hidden;
+    background: var(--card-hi); display: grid; place-items: center; position: relative;
+    box-shadow: 0 8px 20px -10px #000;
+  }
+  .thumb-box img { width: 100%; height: 100%; object-fit: cover; display: none; }
+  .thumb-box img.show { display: block; }
+  .thumb-box .codec-pill {
+    font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase;
+    color: var(--dim); padding: 3px 7px; border-radius: 6px; background: var(--card);
+    border: 1px solid var(--line);
+  }
+  #file .name { font-size: 15px; font-weight: 600; word-break: break-word; }
+  #file .meta { color: var(--dim); font-size: 12px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  #file .grow { flex: 1; min-width: 0; }
+
+  /* rows */
+  .row { display: flex; align-items: center; gap: 10px; min-height: 38px; }
+  .row + .row { margin-top: 8px; }
+  .row > label:not(.switch) { width: 82px; flex: none; color: var(--dim); font-size: 13px; }
+  .row > .grow { flex: 1; min-width: 0; }
+
+  select, input[type=text] {
+    width: 100%; height: 38px; border-radius: 9px; border: 1px solid var(--line);
+    background: var(--card-hi); color: var(--text); font: inherit; font-size: 14px;
+    padding: 0 11px; outline: none;
+  }
+  select {
+    -webkit-appearance: none; appearance: none; padding-right: 30px; text-overflow: ellipsis;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%239a9aa6' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 11px center;
+  }
+  select:focus, input[type=text]:focus { border-color: var(--accent); }
+
+  button, a.btn {
+    font: inherit; font-weight: 500; color: var(--text); background: var(--card-hi);
+    border: 1px solid var(--line); border-radius: 9px; height: 38px; padding: 0 14px;
+    cursor: pointer; white-space: nowrap; transition: filter .15s, transform .05s;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    text-decoration: none;
+  }
+  button:hover, a.btn:hover { filter: brightness(1.12); }
+  button:active, a.btn:active { transform: scale(.98); }
+  button:disabled { opacity: .45; pointer-events: none; }
+  button.primary, a.btn.primary {
+    background: var(--grad); border: 0; color: #fff; font-weight: 600; height: 44px; padding: 0 20px;
+    box-shadow: 0 8px 22px -10px var(--accent-2);
+  }
+  button.big { height: 44px; padding: 0 16px; }
+  button.sm, a.btn.sm { height: 34px; padding: 0 12px; font-size: 13px; }
+  button.link { background: none; border: 0; color: var(--accent); padding: 0 4px; height: auto; }
+
+  .switch { position: relative; width: 44px; height: 26px; flex: none; cursor: pointer; }
+  .switch input { display: none; }
+  .switch span {
+    position: absolute; inset: 0; border-radius: 13px; background: var(--faint); transition: background .2s;
+  }
+  .switch span::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px;
+    border-radius: 50%; background: #fff; transition: transform .2s; box-shadow: 0 1px 3px rgba(0,0,0,.3);
+  }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::after { transform: translateX(18px); }
+
+  .note { color: var(--dim); font-size: 12px; margin-top: 8px; line-height: 1.4; }
+  .note.warn { color: var(--warn); }
+
+  /* speeds */
+  .speeds { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+  .speed .top { display: flex; justify-content: space-between; align-items: baseline; }
+  .speed .val { font-size: 24px; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .speed .val small { font-size: 15px; color: var(--dim); font-weight: 600; }
+  .speed .what { color: var(--dim); font-size: 13px; }
+  .speed .what i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+  input[type=range] {
+    -webkit-appearance: none; appearance: none; width: 100%; height: 6px; border-radius: 3px; margin: 14px 0 6px;
+    background: linear-gradient(to right, var(--c) var(--p), var(--card-hi) var(--p)); outline: none;
+  }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 24px; height: 24px; border-radius: 50%; background: #fff;
+    box-shadow: 0 1px 5px rgba(0,0,0,.4), 0 0 0 4px color-mix(in srgb, var(--c) 25%, transparent);
+    cursor: grab;
+  }
+  input[type=range]::-moz-range-thumb {
+    width: 24px; height: 24px; border: 0; border-radius: 50%; background: #fff;
+    box-shadow: 0 1px 5px rgba(0,0,0,.4), 0 0 0 4px color-mix(in srgb, var(--c) 25%, transparent);
+    cursor: grab;
+  }
+
+  /* timeline */
+  .tl-wrap { margin-top: 16px; }
+  .tl-head { display: flex; justify-content: space-between; gap: 8px; color: var(--dim); font-size: 12px; margin-bottom: 8px; }
+  #tl { width: 100%; height: 52px; display: block; border-radius: 8px; cursor: pointer; touch-action: none; }
+  .tl-foot { display: flex; justify-content: space-between; color: var(--faint); font-size: 11px; margin-top: 5px; font-variant-numeric: tabular-nums; }
+  .estimate {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line);
+  }
+  .estimate .times { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .estimate .times .arrow { color: var(--faint); margin: 0 8px; }
+  .estimate .times .new { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .pill {
+    font-size: 12px; font-weight: 600; color: var(--ok); padding: 4px 10px; border-radius: 99px;
+    background: color-mix(in srgb, var(--ok) 13%, transparent);
+  }
+  .shimmer {
+    height: 52px; border-radius: 8px;
+    background: linear-gradient(90deg, var(--card-hi) 30%, var(--line) 50%, var(--card-hi) 70%);
+    background-size: 300% 100%; animation: sh 1.4s linear infinite;
+  }
+  .shimmer.still { animation: none; }
+  @keyframes sh { from { background-position: 100% 0 } to { background-position: 0 0 } }
+
+  /* segmented */
+  .seg { display: flex; background: var(--card-hi); border-radius: 10px; padding: 3px; gap: 3px; }
+  .seg button {
+    flex: 1; height: auto; padding: 8px 8px; border: 0; background: none; border-radius: 8px;
+    text-align: center; flex-direction: column; gap: 2px;
+  }
+  .seg button b { display: block; font-weight: 600; font-size: 13px; }
+  .seg button span { display: block; font-size: 11px; color: var(--dim); white-space: normal; line-height: 1.25; }
+  .seg button.on { background: var(--card); box-shadow: 0 1px 3px rgba(0,0,0,.25); }
+  .seg button.on b { color: var(--accent); }
+
+  /* result card */
+  #resultCard {
+    display: none;
+    background: color-mix(in srgb, var(--ok) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  }
+  #resultCard.show { display: block; }
+  #resultCard .res-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  #resultCard .res-title { font-weight: 600; font-size: 15px; }
+  #resultCard .res-meta { color: var(--dim); font-size: 12px; margin-top: 2px; }
+  #resultCard .res-btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+
+  /* action bar */
+  .bar {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    padding: 12px 16px calc(14px + env(safe-area-inset-bottom));
+    background: color-mix(in srgb, var(--bg) 86%, transparent); backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px); border-top: 1px solid var(--line); z-index: 4;
+  }
+  .bar > div { max-width: 720px; margin: 0 auto; display: flex; align-items: center; gap: 10px; }
+  .bar .spacer { flex: 1; }
+  .pv { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: 13px; }
+  .pv input { width: 66px; text-align: center; height: 38px; padding: 0 6px; }
+  .pv select { width: 74px; height: 38px; padding: 0 24px 0 9px; }
+  #progress { display: none; }
+  .bar.running #idle { display: none; }
+  .bar.running #progress { display: flex; }
+  .prog { flex: 1; min-width: 0; }
+  .prog .label { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 7px; font-variant-numeric: tabular-nums; font-size: 13px; }
+  .prog .label b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prog .label span { color: var(--dim); white-space: nowrap; }
+  .track { height: 6px; border-radius: 3px; background: var(--card-hi); overflow: hidden; }
+  .fill { height: 100%; width: 0; background: var(--grad); border-radius: 3px; transition: width .25s ease; }
+
+  /* toast / log */
+  #toast {
+    position: fixed; left: 50%; bottom: calc(92px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 6;
+    width: min(calc(100vw - 32px), 560px); box-shadow: 0 16px 40px -12px rgba(0,0,0,.5);
+    display: none; align-items: center; gap: 10px; padding: 12px 15px; border-radius: 12px;
+    background: color-mix(in srgb, var(--ok) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--ok) 30%, transparent);
+  }
+  #toast.bad { background: color-mix(in srgb, var(--bad) 12%, var(--card)); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
+  #toast.show { display: flex; animation: up .25s ease; }
+  @keyframes up { from { opacity: 0; transform: translate(-50%, 8px) } }
+  #toast .x { color: var(--dim); padding: 4px 6px; }
+  #toast .msg { flex: 1; font-size: 13px; }
+  details { margin-top: 10px; color: var(--dim); }
+  details summary { cursor: pointer; font-size: 12px; outline: none; }
+  pre {
+    font: 11px/1.5 ui-monospace, Menlo, monospace; background: var(--card-hi); border-radius: 8px; padding: 10px 12px;
+    max-height: 180px; overflow: auto; white-space: pre-wrap; margin: 8px 0 0; user-select: text; -webkit-user-select: text;
+  }
+
+  /* player modal */
+  .modal {
+    position: fixed; inset: 0; display: none; place-items: center; z-index: 10; padding: 14px;
+    background: rgba(0,0,0,.72); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  }
+  .modal.show { display: grid; animation: fade .18s ease; }
+  @keyframes fade { from { opacity: 0 } }
+  .sheet {
+    width: min(100%, 860px); background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    overflow: hidden; box-shadow: 0 30px 80px -20px #000;
+  }
+  .sheet video { width: 100%; display: block; background: #000; max-height: 68vh; }
+  .sheet .play-warn {
+    display: none; padding: 18px 16px; text-align: center; color: var(--dim); font-size: 13px;
+    background: var(--card-hi);
+  }
+  .sheet .play-warn.show { display: block; }
+  .sheet .foot { display: flex; align-items: center; gap: 8px; padding: 12px 14px; flex-wrap: wrap; }
+  .sheet .foot .t { flex: 1; min-width: 160px; color: var(--dim); font-size: 12px; }
+
+  .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+  .path small { color: var(--dim); font-size: 12px; }
+
+  /* mobile layout */
+  @media (max-width: 580px) {
+    .speeds { grid-template-columns: 1fr; gap: 14px; }
+    #file { flex-wrap: wrap; }
+    .thumb-box { width: 88px; }
+    .badge { display: none; }
+    .bar > #idle { flex-wrap: wrap; }
+    .bar .pv { width: 100%; justify-content: space-between; }
+    .bar .pv input { flex: 1; max-width: 96px; }
+    .bar .spacer { display: none; }
+    .bar #previewBtn, .bar #runBtn { flex: 1; }
+    main { padding-bottom: calc(154px + env(safe-area-inset-bottom)); }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="logo">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><path d="M3 5.5v13a1 1 0 0 0 1.55.83L13 13.7v4.8a1 1 0 0 0 1.55.83l9-6.5a1 1 0 0 0 0-1.66l-9-6.5A1 1 0 0 0 13 5.5v4.8L4.55 4.67A1 1 0 0 0 3 5.5z"/></svg>
+    </div>
+    <div class="title-wrap">
+      <h1>Smart Speedup</h1>
+      <div class="sub">Silence goes fast. Dialogue stays clear.</div>
+    </div>
+    <div class="badge" id="engineBadge">Loading engine…</div>
+  </header>
+
+  <div id="toast">
+    <div class="msg"></div>
+    <button class="link x" id="toastClose" aria-label="Close">✕</button>
+  </div>
+
+  <!-- Hidden file inputs (no restrictive accept on video so iOS Files always enables .mkv) -->
+  <input type="file" id="videoInput" style="display:none">
+  <input type="file" id="srtInput" accept=".srt,.vtt,.txt" style="display:none">
+
+  <section class="card" id="drop">
+    <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="var(--faint)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M2 9h20M7 4v5M12 4v5M17 4v5"/></svg>
+    <div class="big">Choose or drop a movie or episode</div>
+    <div class="sub">MKV, MP4, MOV, AVI, WebM… &nbsp;·&nbsp; <span style="color:var(--accent);font-weight:500">Tap to browse</span></div>
+    <div class="hint">Processed 100% locally in your browser · lossless video copy · nothing uploaded</div>
+  </section>
+
+  <section class="card" id="file">
+    <div class="thumb-box">
+      <img id="thumb" alt="">
+      <span class="codec-pill" id="codecBadge">VIDEO</span>
+    </div>
+    <div class="grow">
+      <div class="name" id="fname"></div>
+      <div class="meta" id="fmeta"></div>
+    </div>
+    <button class="sm" id="changeVideoBtn">Change…</button>
+  </section>
+
+  <section class="card" id="resultCard">
+    <div class="res-top">
+      <div>
+        <div class="res-title" id="resTitle">Ready</div>
+        <div class="res-meta" id="resMeta"></div>
+      </div>
+    </div>
+    <div class="res-btns">
+      <button class="primary sm" id="resWatchBtn">Watch</button>
+      <a class="btn sm" id="resDownloadBtn" download>Download</a>
+      <button class="sm" id="resShareBtn" style="display:none">Share / Save</button>
+    </div>
+  </section>
+
+  <div id="settings" class="disabled">
+    <section class="card">
+      <h2>Tracks</h2>
+      <div class="row"><label>Audio</label><div class="grow"><select id="audio"></select></div></div>
+      <div class="row"><label>Subtitles</label><div class="grow"><select id="subs"></select></div></div>
+      <div class="row" id="srtRow" style="display:none">
+        <label></label>
+        <div class="grow path" id="srtPath"><small>No .srt file chosen</small></div>
+        <button class="sm" id="pickSrtBtn">Choose .srt…</button>
+      </div>
+      <div class="row">
+        <label>Include subs</label>
+        <div class="grow sub">Mux synced default+forced soft subtitles into output</div>
+        <label class="switch"><input type="checkbox" id="burn" checked><span></span></label>
+      </div>
+      <div class="note warn" id="pgsNote" style="display:none">
+        Image-based (PGS) track detected: every cue counts as dialogue. Output defaults to MKV to keep lossless PGS subtitles.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Speed</h2>
+      <div class="speeds">
+        <div class="speed">
+          <div class="top">
+            <div class="what"><i style="background:var(--accent)"></i>Dialogue</div>
+            <div class="val"><span id="dsv">1.5</span><small>×</small></div>
+          </div>
+          <input type="range" id="ds" min="1" max="2.5" step="0.05" value="1.5" style="--c:var(--accent)">
+        </div>
+        <div class="speed">
+          <div class="top">
+            <div class="what"><i style="background:var(--accent-2)"></i>Silence</div>
+            <div class="val"><span id="ssv">3.5</span><small>×</small></div>
+          </div>
+          <input type="range" id="ss" min="1" max="8" step="0.25" value="3.5" style="--c:var(--accent-2)">
+        </div>
+      </div>
+
+      <div class="tl-wrap">
+        <div class="tl-head"><span>Dialogue map · tap or drag to pick preview</span><span id="tlInfo"></span></div>
+        <div id="tlBox"><div class="shimmer still"></div></div>
+        <div class="tl-foot"><span>0:00</span><span id="tlEnd"></span></div>
+      </div>
+
+      <div class="estimate">
+        <div class="times"><span id="estOld">–</span><span class="arrow">→</span><span class="new" id="estNew">–</span></div>
+        <div class="pill" id="estSave" style="visibility:hidden"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Output</h2>
+      <div class="seg" id="containerSeg">
+        <button data-c="mp4" class="on"><b>MP4 (Lossless)</b><span>Zero video re-encode · best phone &amp; Safari playback</span></button>
+        <button data-c="mkv"><b>MKV (Lossless)</b><span>Zero video re-encode · keeps PGS &amp; all codecs</span></button>
+      </div>
+      <div class="note" id="outNote">
+        Video bitstream is copied untouched (preserves 4K, 10-bit, HDR10); only audio is time-stretched.
+      </div>
+      <details id="details" style="display:none"><summary>Engine log</summary><pre id="log"></pre></details>
+    </section>
+  </div>
+</main>
+
+<div class="bar" id="bar">
+  <div id="idle">
+    <div class="pv">
+      <span>Preview</span>
+      <input type="text" id="pstart" value="0:00" inputmode="numeric" aria-label="Preview start time">
+      <span>for</span>
+      <select id="plen" aria-label="Preview length">
+        <option value="30">30s</option>
+        <option value="60" selected>60s</option>
+        <option value="120">2m</option>
+        <option value="300">5m</option>
+      </select>
+    </div>
+    <button class="big" id="previewBtn" disabled>
+      <svg width="11" height="11" viewBox="0 0 10 10"><path d="M1 0.5v9l8-4.5z" fill="currentColor"/></svg>Preview
+    </button>
+    <div class="spacer"></div>
+    <button class="primary" id="runBtn" disabled>Speed up</button>
+  </div>
+  <div id="progress">
+    <div class="prog">
+      <div class="label"><b id="progTitle">Working…</b><span id="progInfo"></span></div>
+      <div class="track"><div class="fill" id="fill"></div></div>
+    </div>
+    <button class="big" id="cancelBtn">Cancel</button>
+  </div>
+</div>
+
+<div class="modal" id="player">
+  <div class="sheet">
+    <video id="video" controls playsinline></video>
+    <div class="play-warn" id="playWarn">
+      This browser can't natively play this container/codec inline. Download or share it to open in VLC, Infuse, or another player.
+    </div>
+    <div class="foot">
+      <div class="t" id="playerInfo"></div>
+      <a class="btn sm" id="playerDownload" download>Download</a>
+      <button class="sm" id="playerShare" style="display:none">Share</button>
+      <button class="primary sm" id="playerClose">Done</button>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import {
+  cleanSrtDisplay,
+  computeChunks,
+  clipChunks,
+  chunksToTsv,
+  warpSrt,
+} from './subtitles.js';
+
+const $ = id => document.getElementById(id);
+
+const S = {
+  file: null,          // browser File object
+  info: null,          // probed metadata
+  rawSrt: null,        // raw SRT text (extracted or external)
+  displaySrt: null,    // cleaned display SRT
+  isPgs: false,
+  srtName: null,
+  chunks: null,        // [['s'|'d', s, e], ...]
+  dialogSecs: 0,
+  silenceSecs: 0,
+  container: 'mp4',    // 'mp4' | 'mkv'
+  pstart: 0,
+  pickedPreview: false,
+  analyzing: false,
+  mapToken: 0,
+  subCache: new Map(), // subTrackIdx -> rawSrt
+  busy: false,
+  result: null,        // { file, url, vttUrl, name, isMkv }
+  previewUrl: null,
+  previewVttUrl: null,
+  previewFile: null,
+};
+
+let worker = null;
+let reqId = 0;
+const pending = new Map();
+
+function spawnWorker() {
+  if (worker) worker.terminate();
+  worker = new Worker('./worker.js');
+  worker.onmessage = e => {
+    const msg = e.data;
+    if (msg.type === 'ready') {
+      const b = $('engineBadge');
+      b.textContent = msg.mt
+        ? `Local WASM · ${msg.threads} cores`
+        : 'Local WASM · 1 core';
+      b.className = 'badge ok';
+      b.title = msg.opfs
+        ? 'Streaming directly to disk (OPFS) — supports multi-GB files with low RAM'
+        : 'Running 100% locally in browser memory';
+      return;
+    }
+    if (msg.type === 'log') {
+      $('details').style.display = '';
+      $('log').textContent += msg.line + '\n';
+      $('log').scrollTop = 1e9;
+      return;
+    }
+    if (msg.type === 'progress') {
+      const pct = Math.round(msg.progress * 100);
+      if (msg.phase === 'extract') {
+        $('tlInfo').textContent = `Reading subtitles… ${pct}%`;
+      } else {
+        $('fill').style.width = `${pct}%`;
+        const eta = msg.progress > 0.03 ? (msg.elapsed / msg.progress - msg.elapsed) : null;
+        $('progInfo').textContent = `${pct}%` + (eta != null && eta > 1 ? ` · ${fmt(eta)} left` : '');
+      }
+      return;
+    }
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.type === 'error') reject(new Error(msg.message));
+      else resolve(msg);
+    }
+  };
+  worker.onerror = e => {
+    const err = new Error(e.message || 'Worker crashed');
+    for (const [, p] of pending) p.reject(err);
+    pending.clear();
+  };
+  worker.postMessage({ type: 'init' });
+}
+
+function callWorker(payload) {
+  const id = ++reqId;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ ...payload, id });
+  });
+}
+
+function fmt(secs) {
+  secs = Math.max(0, Math.round(secs));
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  return h
+    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    : `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function human(secs) {
+  if (secs < 90) return `${Math.round(secs)}s`;
+  const m = Math.round(secs / 60);
+  return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m} min`;
+}
+
+function fmtBytes(b) {
+  if (b >= 1e9) return `${(b / 1e9).toFixed(2)} GB`;
+  if (b >= 1e6) return `${(b / 1e6).toFixed(1)} MB`;
+  if (b >= 1e3) return `${(b / 1e3).toFixed(0)} KB`;
+  return `${b} B`;
+}
+
+function parseTime(t) {
+  const parts = t.trim().split(':').map(Number);
+  if (parts.some(Number.isNaN)) return NaN;
+  return parts.reduce((acc, p) => acc * 60 + p, 0);
+}
+
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+function toast(msg, kind = 'ok') {
+  const t = $('toast');
+  t.className = 'show' + (kind === 'bad' ? ' bad' : '');
+  t.querySelector('.msg').textContent = msg;
+}
+
+function showError(e) {
+  toast(e && e.message ? e.message : String(e), 'bad');
+}
+
+function canShareFile(file) {
+  try {
+    return !!(navigator.share && navigator.canShare && file && navigator.canShare({ files: [file] }));
+  } catch (_) {
+    return false;
+  }
+}
+
+async function shareFile(file) {
+  if (!file) return;
+  try {
+    await navigator.share({ files: [file], title: file.name });
+  } catch (e) {
+    if (e && e.name !== 'AbortError') showError(e);
+  }
+}
+
+/* ── thumbnail helper (instant via browser <video> when natively playable) ── */
+
+function tryPosterThumb(file, duration) {
+  const img = $('thumb');
+  img.classList.remove('show');
+  img.removeAttribute('src');
+  $('codecBadge').style.display = '';
+
+  const ext = (file.name || '').toLowerCase();
+  if (!/\.(mp4|m4v|mov|webm)$/.test(ext)) return;
+
+  const url = URL.createObjectURL(file);
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = 'metadata';
+  let done = false;
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    v.removeAttribute('src');
+    v.load();
+    URL.revokeObjectURL(url);
+  };
+  v.onloadedmetadata = () => {
+    v.currentTime = Math.min((duration || v.duration || 10) * 0.1, 60);
+  };
+  v.onseeked = () => {
+    try {
+      const c = document.createElement('canvas');
+      c.width = 320;
+      c.height = Math.max(1, Math.round(320 * (v.videoHeight / (v.videoWidth || 1))));
+      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+      img.src = c.toDataURL('image/jpeg', 0.8);
+      img.classList.add('show');
+      $('codecBadge').style.display = 'none';
+    } catch (_) {}
+    cleanup();
+  };
+  v.onerror = cleanup;
+  setTimeout(cleanup, 5000);
+  v.src = url;
+}
+
+/* ── load video file ─────────────────────────────────────────────────────── */
+
+async function loadVideoFile(file) {
+  if (!file || S.busy) return;
+  $('toast').className = '';
+  clearResult();
+  S.subCache.clear();
+  S.rawSrt = null;
+  S.displaySrt = null;
+  S.srtName = null;
+  S.chunks = null;
+  S.file = file;
+
+  $('drop').style.display = 'none';
+  $('file').classList.add('show');
+  $('fname').textContent = file.name;
+  $('fmeta').textContent = `Inspecting ${fmtBytes(file.size)}…`;
+  $('codecBadge').textContent = '…';
+  $('settings').classList.add('disabled');
+  updateButtons();
+
+  try {
+    const res = await callWorker({ type: 'probe', file });
+    const info = res.info;
+    S.info = info;
+
+    $('codecBadge').textContent = (info.videoCodec || 'VIDEO').toUpperCase();
+    $('fmeta').textContent = `${fmt(info.duration)} · ${info.size} · ${Math.round(info.fps * 100) / 100} fps · ${fmtBytes(info.fileSize)}`;
+    tryPosterThumb(file, info.duration);
+
+    $('audio').innerHTML = info.audio
+      .map((a, i) => `<option value="${i}">${esc(a.label)}</option>`)
+      .join('');
+    $('audio').value = info.audioDefault;
+
+    $('subs').innerHTML =
+      info.subs.map((s, i) => `<option value="${i}">${esc(s.label)}</option>`).join('') +
+      `<option value="ext">External .srt file…</option>`;
+    $('subs').value = info.subsDefault >= 0 ? info.subsDefault : 'ext';
+
+    setContainer(info.defIsPgs ? 'mkv' : 'mp4');
+
+    $('tlEnd').textContent = fmt(info.duration);
+    $('estOld').textContent = fmt(info.duration);
+    $('settings').classList.remove('disabled');
+    S.pstart = Math.round(info.duration * 0.25);
+    S.pickedPreview = false;
+    clampPreview();
+    subsChanged();
+  } catch (e) {
+    showError(e);
+    $('drop').style.display = '';
+    $('file').classList.remove('show');
+    S.file = null;
+    S.info = null;
+  }
+}
+
+function setContainer(c) {
+  S.container = c;
+  for (const b of $('containerSeg').children) {
+    b.classList.toggle('on', b.dataset.c === c);
+  }
+  updateContainerNote();
+}
+
+function updateContainerNote() {
+  const burn = $('burn').checked;
+  if (S.isPgs && burn && S.container === 'mp4') {
+    $('outNote').className = 'note warn';
+    $('outNote').textContent = 'MP4 cannot hold image-based PGS subtitles — PGS subs will be omitted in MP4. Switch to MKV to keep lossless PGS subtitles.';
+  } else if (S.container === 'mkv') {
+    $('outNote').className = 'note';
+    $('outNote').textContent = 'MKV preserves bit-exact video (4K/10-bit/HDR/VP9/AV1) and lossless SRT or PGS subtitles. Play in VLC, Infuse, or mpv.';
+  } else {
+    $('outNote').className = 'note';
+    $('outNote').textContent = 'MP4 copies H.264/HEVC video untouched (4K, 10-bit, HDR10) with synced soft subtitles — plays directly on iPhone, Safari, and Android.';
+  }
+}
+
+/* ── subtitles -> speed map ─────────────────────────────────────────────── */
+
+function subsChanged() {
+  const ext = $('subs').value === 'ext';
+  $('srtRow').style.display = ext ? '' : 'none';
+  if (ext) {
+    S.isPgs = false;
+    $('pgsNote').style.display = 'none';
+    updateContainerNote();
+    if (!S.srtName) {
+      S.rawSrt = null;
+      S.displaySrt = null;
+      S.chunks = null;
+      S.analyzing = false;
+      $('srtPath').innerHTML = '<small>No .srt file chosen</small>';
+      $('tlInfo').textContent = 'Choose an .srt file';
+      updateButtons();
+      drawTimeline();
+      estimate();
+      return;
+    }
+    buildMapFromSrt(S.rawSrt, false);
+    return;
+  }
+  analyzeEmbedded(Number($('subs').value));
+}
+
+async function loadExternalSrt(file) {
+  if (!file) return;
+  const text = await file.text();
+  S.srtName = file.name;
+  S.rawSrt = text;
+  $('srtPath').textContent = file.name;
+  buildMapFromSrt(text, false);
+}
+
+async function analyzeEmbedded(subIdx) {
+  const token = ++S.mapToken;
+  const subMeta = S.info.subs[subIdx];
+  const isPgs = !!(subMeta && subMeta.pgs);
+  S.isPgs = isPgs;
+  $('pgsNote').style.display = isPgs ? '' : 'none';
+  if (isPgs) setContainer('mkv');
+  else updateContainerNote();
+
+  if (S.subCache.has(subIdx)) {
+    buildMapFromSrt(S.subCache.get(subIdx), isPgs);
+    return;
+  }
+
+  S.chunks = null;
+  S.analyzing = true;
+  updateButtons();
+  drawTimeline();
+  estimate();
+  $('tlInfo').textContent = 'Reading subtitles…';
+
+  try {
+    const res = await callWorker({ type: 'extract_subs', file: S.file, subTrack: subIdx });
+    if (token !== S.mapToken) return;
+    S.subCache.set(subIdx, res.srt);
+    S.analyzing = false;
+    buildMapFromSrt(res.srt, isPgs);
+  } catch (e) {
+    if (token !== S.mapToken) return;
+    S.analyzing = false;
+    $('tlInfo').textContent = '';
+    showError(e);
+    updateButtons();
+    drawTimeline();
+    estimate();
+  }
+}
+
+function buildMapFromSrt(rawSrt, isPgs) {
+  S.rawSrt = rawSrt;
+  S.displaySrt = cleanSrtDisplay(rawSrt);
+  S.isPgs = isPgs;
+  const chunks = computeChunks(rawSrt, S.info.duration);
+  S.chunks = chunks;
+  S.dialogSecs = chunks.reduce((a, [k, s, e]) => a + (k === 'd' ? e - s : 0), 0);
+  S.silenceSecs = chunks.reduce((a, [k, s, e]) => a + (k === 's' ? e - s : 0), 0);
+  const total = S.dialogSecs + S.silenceSecs || 1;
+  const pct = Math.round((100 * S.dialogSecs) / total);
+  $('tlInfo').textContent = `${pct}% dialogue`;
+  autoPreview();
+  updateButtons();
+  drawTimeline();
+  estimate();
+}
+
+/* ── speeds, estimate, timeline ─────────────────────────────────────────── */
+
+function sliders() {
+  for (const id of ['ds', 'ss']) {
+    const el = $(id);
+    const p = ((el.value - el.min) / (el.max - el.min)) * 100;
+    el.style.setProperty('--p', p + '%');
+    $(id + 'v').textContent = Number(el.value).toFixed(2).replace(/0$/, '');
+  }
+  estimate();
+}
+
+function estimate() {
+  if (!S.chunks) {
+    $('estNew').textContent = '–';
+    $('estSave').style.visibility = 'hidden';
+    return;
+  }
+  const ds = Number($('ds').value);
+  const ss = Number($('ss').value);
+  const out = S.dialogSecs / ds + S.silenceSecs / ss;
+  const total = S.dialogSecs + S.silenceSecs;
+  $('estNew').textContent = fmt(out);
+  $('estSave').textContent = `saves ${human(total - out)} · ${Math.round(100 - (out / total) * 100)}%`;
+  $('estSave').style.visibility = '';
+}
+
+function drawTimeline() {
+  const box = $('tlBox');
+  if (!S.chunks) {
+    box.innerHTML = `<div class="shimmer${S.analyzing ? '' : ' still'}"></div>`;
+    return;
+  }
+  let c = $('tl');
+  if (!c) {
+    box.innerHTML = '<canvas id="tl"></canvas>';
+    c = $('tl');
+    let dragging = false;
+    const at = e => {
+      const r = c.getBoundingClientRect();
+      S.pickedPreview = true;
+      S.pstart = ((e.clientX - r.left) / r.width) * S.info.duration - Number($('plen').value) / 2;
+      clampPreview();
+      drawTimeline();
+    };
+    c.onpointerdown = e => { dragging = true; c.setPointerCapture(e.pointerId); at(e); };
+    c.onpointermove = e => dragging && at(e);
+    c.onpointerup = () => { dragging = false; };
+    c.onpointercancel = () => { dragging = false; };
+  }
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 300;
+  const h = c.clientHeight || 52;
+  c.width = w * dpr;
+  c.height = h * dpr;
+  const g = c.getContext('2d');
+  const css = getComputedStyle(document.documentElement);
+  const v = n => css.getPropertyValue(n).trim();
+  g.scale(dpr, dpr);
+  const D = S.info.duration || 1;
+  const x = t => (t / D) * w;
+
+  g.save();
+  g.beginPath();
+  if (g.roundRect) g.roundRect(0, 0, w, h, 8);
+  else g.rect(0, 0, w, h);
+  g.clip();
+  g.fillStyle = v('--card-hi');
+  g.fillRect(0, 0, w, h);
+
+  // Silence band
+  g.globalAlpha = 0.35;
+  g.fillStyle = v('--accent-2');
+  g.fillRect(0, h / 2 - 3, w, 6);
+
+  // Dialogue blocks
+  g.globalAlpha = 1;
+  g.fillStyle = v('--accent');
+  for (const [k, s, e] of S.chunks) {
+    if (k !== 'd') continue;
+    const bx = x(s);
+    const bw = Math.max(x(e) - bx, 1.5);
+    g.fillRect(bx, 7, bw, h - 14);
+  }
+
+  // Preview selection window
+  const ps = x(S.pstart);
+  const pw = Math.max(x(Number($('plen').value)), 6);
+  g.fillStyle = 'rgba(255,255,255,.15)';
+  g.fillRect(ps, 0, pw, h);
+  g.restore();
+
+  g.strokeStyle = v('--text');
+  g.lineWidth = 2;
+  g.beginPath();
+  if (g.roundRect) g.roundRect(ps + 1, 1, pw - 2, h - 2, 5);
+  else g.rect(ps + 1, 1, pw - 2, h - 2);
+  g.stroke();
+}
+
+function autoPreview() {
+  if (S.pickedPreview || !S.chunks || !S.info) return;
+  const len = Number($('plen').value);
+  const D = S.info.duration;
+  const lo = D * 0.1;
+  const hi = D * 0.85 - len;
+  if (hi <= lo) return;
+  const dialog = S.chunks.filter(([k]) => k === 'd');
+  const step = Math.max(2, (hi - lo) / 400);
+  let best = -1;
+  for (let t = lo; t <= hi; t += step) {
+    let talk = 0;
+    let lines = 0;
+    for (const [, s, e] of dialog) {
+      if (e <= t) continue;
+      if (s >= t + len) break;
+      talk += Math.min(e, t + len) - Math.max(s, t);
+      lines++;
+    }
+    const score = 1 - Math.abs(talk / len - 0.5) * 2 + (0.3 * Math.min(lines, 6)) / 6;
+    if (score > best) { best = score; S.pstart = t; }
+  }
+  clampPreview();
+}
+
+function clampPreview() {
+  const len = Number($('plen').value);
+  const D = S.info ? S.info.duration : 0;
+  S.pstart = Math.round(Math.max(0, Math.min(S.pstart, Math.max(0, D - len))));
+  $('pstart').value = fmt(S.pstart);
+}
+
+/* ── run preview / full speedup ─────────────────────────────────────────── */
+
+function updateButtons() {
+  const ok = !!(S.file && S.info && S.chunks && !S.busy);
+  $('previewBtn').disabled = !ok;
+  $('runBtn').disabled = !ok;
+}
+
+function clearResult() {
+  if (S.result) {
+    if (S.result.url) URL.revokeObjectURL(S.result.url);
+    if (S.result.vttUrl) URL.revokeObjectURL(S.result.vttUrl);
+    S.result = null;
+  }
+  $('resultCard').classList.remove('show');
+}
+
+function baseOutputName(preview, ext) {
+  const stem = S.file.name.replace(/\.[^.]+$/, '');
+  return preview ? `${stem} (Preview).${ext}` : `${stem} (Sped).${ext}`;
+}
+
+async function runJob(preview) {
+  if (!S.file || !S.chunks || S.busy) return;
+  S.busy = true;
+  $('toast').className = '';
+  $('log').textContent = '';
+  $('details').style.display = '';
+  $('fill').style.width = '0%';
+  $('progTitle').textContent = preview ? `Rendering preview from ${fmt(S.pstart)}` : 'Speeding up';
+  $('progInfo').textContent = 'Starting…';
+  $('bar').classList.add('running');
+  $('settings').classList.add('disabled');
+  updateButtons();
+
+  const ds = Number($('ds').value);
+  const ss = Number($('ss').value);
+  const burn = $('burn').checked;
+  const extSub = $('subs').value === 'ext';
+  const subTrack = extSub ? -1 : Number($('subs').value);
+  const audioTrack = Number($('audio').value);
+
+  // Preview always uses MP4 for browser <video> playback unless user chose MKV for full run
+  const outExt = preview ? 'mp4' : S.container;
+  const outputName = baseOutputName(preview, outExt);
+
+  let chunks = S.chunks;
+  let hasSlice = false;
+  let sliceStart = 0;
+  let sliceEnd = 0;
+  if (preview) {
+    const len = Number($('plen').value);
+    const end = Math.min(S.info.duration, S.pstart + len);
+    chunks = clipChunks(S.chunks, S.pstart, end);
+    if (!chunks.length) {
+      finishBusy();
+      toast('Selected preview range is empty.', 'bad');
+      return;
+    }
+    hasSlice = true;
+    sliceStart = chunks[0][1];
+    sliceEnd = chunks[chunks.length - 1][2];
+  }
+
+  const chunksTsv = chunksToTsv(chunks, ds, ss);
+
+  let subSrt = '';
+  let subCopyTrack = -1;
+  let vttText = null;
+
+  if (burn) {
+    if (S.isPgs) {
+      if (outExt === 'mkv' && subTrack >= 0) {
+        subCopyTrack = subTrack;
+      }
+    } else if (S.displaySrt) {
+      const warped = warpSrt(S.displaySrt, chunks, ds, ss);
+      subSrt = warped.srt;
+      if (warped.count > 0) vttText = warped.vtt;
+    }
+  }
+
+  try {
+    const res = await callWorker({
+      type: 'speedup',
+      file: S.file,
+      outputName,
+      chunksTsv,
+      subSrt,
+      audioTrack,
+      subCopyTrack,
+      dropNonrefFps: 48.0,
+      sliceStart,
+      sliceEnd,
+      hasSlice,
+      preview,
+    });
+
+    finishBusy();
+    const took = res.elapsed < 10 ? `${res.elapsed.toFixed(1)}s` : fmt(res.elapsed);
+
+    if (preview) {
+      if (S.previewUrl) URL.revokeObjectURL(S.previewUrl);
+      if (S.previewVttUrl) URL.revokeObjectURL(S.previewVttUrl);
+      S.previewFile = res.file;
+      S.previewUrl = URL.createObjectURL(res.file);
+      S.previewVttUrl = vttText
+        ? URL.createObjectURL(new Blob([vttText], { type: 'text/vtt; charset=utf-8' }))
+        : null;
+      const len = Number($('plen').value);
+      openPlayer(
+        S.previewUrl,
+        S.previewVttUrl,
+        res.file,
+        `Preview · ${fmt(S.pstart)}–${fmt(S.pstart + len)} at ${ds}× / ${ss}× · ${took} · ${fmtBytes(res.file.size)}`
+      );
+    } else {
+      clearResult();
+      const url = URL.createObjectURL(res.file);
+      const vttUrl = vttText
+        ? URL.createObjectURL(new Blob([vttText], { type: 'text/vtt; charset=utf-8' }))
+        : null;
+      S.result = { file: res.file, url, vttUrl, name: res.outputName, isMkv: res.isMkv };
+
+      $('resTitle').textContent = `Done in ${took}`;
+      $('resMeta').textContent = `${res.outputName} · ${fmtBytes(res.file.size)}`;
+      $('resDownloadBtn').href = url;
+      $('resDownloadBtn').download = res.outputName;
+      $('resWatchBtn').style.display = res.isMkv ? 'none' : '';
+      $('resShareBtn').style.display = canShareFile(res.file) ? '' : 'none';
+      $('resultCard').classList.add('show');
+      $('resultCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      toast(`Finished in ${took} (${fmtBytes(res.file.size)})`);
+    }
+  } catch (e) {
+    finishBusy();
+    if (e.message !== 'Cancelled') {
+      showError(e);
+      $('details').open = true;
+    }
+  }
+}
+
+function finishBusy() {
+  S.busy = false;
+  $('bar').classList.remove('running');
+  if (S.info) $('settings').classList.remove('disabled');
+  updateButtons();
+}
+
+function cancelJob() {
+  if (!S.busy) return;
+  for (const [, p] of pending) p.reject(new Error('Cancelled'));
+  pending.clear();
+  spawnWorker();
+  finishBusy();
+  toast('Cancelled.', 'bad');
+}
+
+/* ── player modal ───────────────────────────────────────────────────────── */
+
+let activePlayerFile = null;
+
+function openPlayer(url, vttUrl, file, info) {
+  activePlayerFile = file;
+  $('playerInfo').textContent = info;
+  $('playWarn').classList.remove('show');
+  $('playerDownload').href = url;
+  $('playerDownload').download = file.name;
+  $('playerShare').style.display = canShareFile(file) ? '' : 'none';
+
+  const v = $('video');
+  v.innerHTML = '';
+  v.src = url;
+  if (vttUrl) {
+    const tr = document.createElement('track');
+    tr.kind = 'subtitles';
+    tr.label = 'Subtitles';
+    tr.srclang = 'en';
+    tr.src = vttUrl;
+    tr.default = true;
+    v.appendChild(tr);
+  }
+  v.onerror = () => $('playWarn').classList.add('show');
+  v.onloadedmetadata = () => { if (v.videoWidth === 0) $('playWarn').classList.add('show'); };
+  $('player').classList.add('show');
+  v.play().catch(() => {});
+}
+
+function closePlayer() {
+  const v = $('video');
+  v.pause();
+  v.innerHTML = '';
+  v.removeAttribute('src');
+  v.load();
+  $('player').classList.remove('show');
+}
+
+/* ── wiring ─────────────────────────────────────────────────────────────── */
+
+$('drop').onclick = () => $('videoInput').click();
+$('changeVideoBtn').onclick = () => $('videoInput').click();
+$('videoInput').onchange = e => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (f) loadVideoFile(f);
+};
+
+$('pickSrtBtn').onclick = () => $('srtInput').click();
+$('srtInput').onchange = e => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (f) loadExternalSrt(f);
+};
+
+$('subs').onchange = () => {
+  if ($('subs').value === 'ext') S.srtName = null;
+  subsChanged();
+};
+$('burn').onchange = updateContainerNote;
+$('ds').oninput = $('ss').oninput = sliders;
+$('plen').onchange = () => { autoPreview(); clampPreview(); drawTimeline(); };
+$('pstart').onchange = () => {
+  const t = parseTime($('pstart').value);
+  if (!Number.isNaN(t)) { S.pstart = t; S.pickedPreview = true; }
+  clampPreview();
+  drawTimeline();
+};
+
+for (const b of $('containerSeg').children) {
+  b.onclick = () => setContainer(b.dataset.c);
+}
+
+$('previewBtn').onclick = () => runJob(true);
+$('runBtn').onclick = () => runJob(false);
+$('cancelBtn').onclick = cancelJob;
+$('toastClose').onclick = () => { $('toast').className = ''; };
+
+$('resWatchBtn').onclick = () => {
+  if (!S.result) return;
+  openPlayer(S.result.url, S.result.vttUrl, S.result.file, S.result.name);
+};
+$('resShareBtn').onclick = () => S.result && shareFile(S.result.file);
+$('playerShare').onclick = () => activePlayerFile && shareFile(activePlayerFile);
+$('playerClose').onclick = closePlayer;
+$('player').onclick = e => { if (e.target === $('player')) closePlayer(); };
+
+// Desktop drag-and-drop
+document.addEventListener('dragover', e => {
+  e.preventDefault();
+  $('drop').classList.add('over');
+});
+document.addEventListener('dragleave', e => {
+  if (!e.relatedTarget) $('drop').classList.remove('over');
+});
+document.addEventListener('drop', e => {
+  e.preventDefault();
+  $('drop').classList.remove('over');
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  if (/\.(srt|vtt)$/i.test(f.name) && S.file) {
+    $('subs').value = 'ext';
+    $('srtRow').style.display = '';
+    loadExternalSrt(f);
+  } else {
+    loadVideoFile(f);
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') closePlayer();
+});
+window.addEventListener('resize', drawTimeline);
+
+sliders();
+spawnWorker();
+</script>
+</body>
+</html>

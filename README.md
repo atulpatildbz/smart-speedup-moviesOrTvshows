@@ -26,6 +26,30 @@ uv tool install git+https://github.com/atulpatildbz/smart-speedup-moviesOrTvshow
 
 This installs a `smart-speedup` command that takes the same flags as `splitspeedconcatV2.py`.
 
+## Browser & Phone (Zero Install, 100% Local WebAssembly)
+
+Use it directly in your phone or desktop browser at **https://atulpatildbz.github.io/smart-speedup-moviesOrTvshows/** — no installation, no server, nothing uploaded.
+
+The `web/` directory is a standalone browser-native version of the same C engine (`fast_speedup.c` + minimal FFmpeg compiled to WebAssembly, ~1.25 MB gzipped):
+
+- **Same formats as desktop**: MKV, MP4, MOV, AVI, WebM, MPEG-TS; bit-exact video copy for H.264, HEVC 10-bit, HDR10, Dolby Vision, AV1, VP9; audio decoding for AAC, AC3, EAC3, DTS, Opus, FLAC, Vorbis, TrueHD, MP3, PCM; embedded SRT/ASS/WebVTT/`mov_text` and binary Blu-ray PGS subtitles plus external `.srt`.
+- **Same lossless speed & O(1) RAM**: Uses WebAssembly SIMD + pthreads (multi-core via `coi-serviceworker.js` on static HTTPS hosts), streams input via `FileReaderSync` (`File.slice`), and streams output directly to disk via OPFS (`FileSystemSyncAccessHandle`) — handles multi-GB movies right on a phone without uploading anything.
+- **Mobile-first UI**: Touch-friendly dialogue timeline, live runtime estimate, inline preview with synced WebVTT subtitles, and Download + native Share (`Save to Files` / open in VLC or Infuse).
+
+Host `web/` on any static host (a GitHub Pages workflow is included at `.github/workflows/pages.yml`), or serve it locally:
+
+```sh
+smart-speedup-web
+# or from a checkout:
+python -m speedup_gui --web
+```
+
+To rebuild the WebAssembly binaries from source (requires Emscripten):
+
+```sh
+./scripts/build_wasm.sh
+```
+
 ## GUI
 
 ```sh

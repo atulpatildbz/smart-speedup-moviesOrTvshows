@@ -18,7 +18,9 @@
 
 #include <errno.h>
 #include <math.h>
+#ifndef FAST_SPEEDUP_NO_PTHREADS
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +39,14 @@
 #include <libavutil/rational.h>
 #include <libavutil/time.h>
 #include <libswresample/swresample.h>
+
+#ifdef FAST_SPEEDUP_CUSTOM_IO
+extern int fs_custom_open_input(AVFormatContext **out_fmt, const char *path);
+extern void fs_custom_close_input(AVFormatContext **fmt);
+extern int fs_custom_open_output(AVFormatContext *out_fmt, const char *path);
+extern void fs_custom_close_output(AVFormatContext *out_fmt);
+extern void fs_custom_progress(double prog_frac, int64_t v_kept, double prog_s, double total_s);
+#endif
 
 /* ── Speed map ─────────────────────────────────────────────────────────── */
 
@@ -955,7 +965,11 @@ static int write_srt_cue(AVFormatContext *out_fmt, AVCodecContext *sub_enc_ctx,
 
 /* ── Main ──────────────────────────────────────────────────────────────── */
 
+#ifdef FAST_SPEEDUP_LIBRARY
+int fast_speedup_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *chunks_path = NULL;
@@ -966,11 +980,20 @@ int main(int argc, char **argv) {
     double drop_nonref_fps = 48.0;
     int audio_bitrate = 0;
     int aac_at_quality = 2; /* fast high-quality Apple AudioToolbox AAC */
+#ifdef FAST_SPEEDUP_NO_PTHREADS
+    int num_threads = 1;
+#else
     int num_threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (num_threads < 1) num_threads = 4;
+#endif
     int audio_only = 0;
     int has_slice = 0;
     double slice_start = 0.0, slice_end = 0.0;
+#ifdef __EMSCRIPTEN__
+    double window_secs = 45.0;
+#else
+    double window_secs = 150.0;
+#endif
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) input_path = argv[++i];
@@ -984,10 +1007,17 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--audio-bitrate") == 0 && i + 1 < argc) audio_bitrate = atoi(argv[++i]);
         else if (strcmp(argv[i], "--aac-at-quality") == 0 && i + 1 < argc) aac_at_quality = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) num_threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--window-secs") == 0 && i + 1 < argc) window_secs = atof(argv[++i]);
         else if (strcmp(argv[i], "--audio-only") == 0) audio_only = 1;
         else if (strcmp(argv[i], "--start") == 0 && i + 1 < argc) { slice_start = atof(argv[++i]); has_slice = 1; }
         else if (strcmp(argv[i], "--end") == 0 && i + 1 < argc) { slice_end = atof(argv[++i]); has_slice = 1; }
     }
+#ifdef FAST_SPEEDUP_NO_PTHREADS
+    num_threads = 1;
+#else
+    if (num_threads < 1) num_threads = 1;
+#endif
+    if (window_secs < 10.0) window_secs = 10.0;
 
     if (!input_path || !output_path || !chunks_path) {
         fprintf(stderr, "Usage: fast_speedup --input IN --output OUT --chunks TSV [options]\n");
@@ -1010,12 +1040,24 @@ int main(int argc, char **argv) {
 
     /* 1. Open input */
     AVFormatContext *in_fmt = NULL;
+#ifdef FAST_SPEEDUP_CUSTOM_IO
+    if (fs_custom_open_input(&in_fmt, input_path) < 0) {
+        fprintf(stderr, "fast_speedup: cannot open input %s\n", input_path);
+        free(sm.items);
+        return 1;
+    }
+#else
     if (avformat_open_input(&in_fmt, input_path, NULL, NULL) < 0) {
         fprintf(stderr, "fast_speedup: cannot open input %s\n", input_path);
         return 1;
     }
+#endif
     if (avformat_find_stream_info(in_fmt, NULL) < 0) {
         fprintf(stderr, "fast_speedup: cannot read stream info\n");
+#ifdef FAST_SPEEDUP_CUSTOM_IO
+        fs_custom_close_input(&in_fmt);
+        free(sm.items);
+#endif
         return 1;
     }
 
@@ -1195,12 +1237,19 @@ int main(int argc, char **argv) {
         av_dict_copy(&out_s->metadata, in_s->metadata, 0);
     }
 
+#ifdef FAST_SPEEDUP_CUSTOM_IO
+    if (fs_custom_open_output(out_fmt, output_path) < 0) {
+        fprintf(stderr, "fast_speedup: cannot open output %s\n", output_path);
+        return 1;
+    }
+#else
     if (!(out_fmt->oformat->flags & AVFMT_NOFILE)) {
         if (avio_open(&out_fmt->pb, output_path, AVIO_FLAG_WRITE) < 0) {
             fprintf(stderr, "fast_speedup: cannot open output %s\n", output_path);
             return 1;
         }
     }
+#endif
 
     AVDictionary *mux_opts = NULL;
     if (!is_mkv && !audio_only) {
@@ -1217,15 +1266,15 @@ int main(int argc, char **argv) {
     }
     av_dict_free(&mux_opts);
 
-    /* 4. Streaming windowed loop (150s output windows -> ~15s/thread -> <150MB total RAM) */
+    /* 4. Streaming windowed loop (bounded RAM) */
     AVRational v_tb = (!audio_only && in_v_idx >= 0) ? in_fmt->streams[in_v_idx]->time_base : (AVRational){1, 1000};
     AVRational a_tb = in_fmt->streams[in_a_idx]->time_base;
     AVRational s_tb = (in_s_idx >= 0) ? in_fmt->streams[in_s_idx]->time_base : (AVRational){1, 1000};
 
     int64_t total_out_samples = llround(sm.total_out * sr);
     int64_t total_aac_frames = (total_out_samples + AAC_FRAME_SAMPLES - 1) / AAC_FRAME_SAMPLES;
-    /* ~150s per window, aligned to num_threads * AAC frames */
-    int64_t window_frames = (int64_t)((150.0 * sr) / AAC_FRAME_SAMPLES);
+    /* window_secs per window, aligned to AAC frames */
+    int64_t window_frames = (int64_t)((window_secs * sr) / AAC_FRAME_SAMPLES);
     if (window_frames < 256) window_frames = 256;
 
     PacketList v_pkts = {0}, a_pkts = {0}, s_pkts = {0};
@@ -1246,7 +1295,9 @@ int main(int argc, char **argv) {
     int64_t t_demux_us = 0, t_audio_us = 0, t_mux_us = 0;
 
     AudioWorker *workers = calloc((size_t)num_threads, sizeof(AudioWorker));
+#ifndef FAST_SPEEDUP_NO_PTHREADS
     pthread_t *tids = calloc((size_t)num_threads, sizeof(pthread_t));
+#endif
 
     for (int64_t wf_start = 0; wf_start < total_aac_frames; wf_start += window_frames) {
         int64_t wf_end = wf_start + window_frames;
@@ -1335,12 +1386,22 @@ int main(int argc, char **argv) {
             w->is_very_last = (is_last_window && i + 1 == nw);
             w->out_sample_end = w->is_very_last ? total_out_samples : (f1 * AAC_FRAME_SAMPLES);
             w->total_out_samples = total_out_samples;
-            pthread_create(&tids[i], NULL, audio_worker_main, w);
+#ifndef FAST_SPEEDUP_NO_PTHREADS
+            if (nw > 1) {
+                pthread_create(&tids[i], NULL, audio_worker_main, w);
+            } else {
+                audio_worker_main(w);
+            }
+#else
+            audio_worker_main(w);
+#endif
         }
 
         int audio_err = 0;
         for (int i = 0; i < nw; i++) {
-            pthread_join(tids[i], NULL);
+#ifndef FAST_SPEEDUP_NO_PTHREADS
+            if (nw > 1) pthread_join(tids[i], NULL);
+#endif
             if (workers[i].err) audio_err = 1;
         }
         t_audio_us += av_gettime_relative() - ta0;
@@ -1550,14 +1611,23 @@ int main(int argc, char **argv) {
             double ps = fmod(prog_s, 60.0);
             fprintf(stderr, "frame=%lld time=%02d:%02d:%05.2f\r", (long long)v_kept, ph, pm, ps);
             fflush(stderr);
+#ifdef FAST_SPEEDUP_CUSTOM_IO
+            double frac = sm.total_out > 0.0 ? (prog_s / sm.total_out) : 1.0;
+            if (frac > 0.999 && !is_last_window) frac = 0.999;
+            fs_custom_progress(frac, v_kept, prog_s, sm.total_out);
+#endif
         }
     }
 
     int64_t tt0 = av_gettime_relative();
     av_write_trailer(out_fmt);
+#ifdef FAST_SPEEDUP_CUSTOM_IO
+    fs_custom_close_output(out_fmt);
+#else
     if (!(out_fmt->oformat->flags & AVFMT_NOFILE)) {
         avio_closep(&out_fmt->pb);
     }
+#endif
     t_mux_us += av_gettime_relative() - tt0;
 
     double total_s = (av_gettime_relative() - t_start_us) / 1e6;
@@ -1570,12 +1640,18 @@ int main(int argc, char **argv) {
     free_srt(&srt_cues);
     avformat_free_context(out_fmt);
     free(workers);
+#ifndef FAST_SPEEDUP_NO_PTHREADS
     free(tids);
+#endif
     av_channel_layout_uninit(&enc_ch_layout);
     pktlist_free(&v_pkts);
     pktlist_free(&a_pkts);
     pktlist_free(&s_pkts);
+#ifdef FAST_SPEEDUP_CUSTOM_IO
+    fs_custom_close_input(&in_fmt);
+#else
     avformat_close_input(&in_fmt);
+#endif
     free(sm.items);
     return 0;
 }

@@ -21,11 +21,6 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import webview
-from webview.dom import DOMEventHandler
-
-import splitspeedconcatV2 as core
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUALITY = {
     'lossless': [],
@@ -69,16 +64,19 @@ class Api:
     # ── files ───────────────────────────────────────────────────────────
 
     def pick_video(self):
+        import webview
         paths = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=VIDEO_TYPES)
         return self.load(paths[0]) if paths else None
 
     def pick_srt(self, near):
+        import webview
         paths = self._window.create_file_dialog(
             webview.FileDialog.OPEN, directory=os.path.dirname(near),
             file_types=('Subtitles (*.srt)', 'All files (*.*)'))
         return paths[0] if paths else None
 
     def pick_output(self, current):
+        import webview
         path = self._window.create_file_dialog(
             webview.FileDialog.SAVE, directory=os.path.dirname(current),
             save_filename=os.path.basename(current))
@@ -143,6 +141,7 @@ class Api:
 
     def analyze(self, path, track, srt):
         """Dialogue/silence map for the timeline and the length estimate."""
+        import splitspeedconcatV2 as core
         work = tempfile.mkdtemp(dir=self._workdir)
         try:
             chunks, duration, is_pgs, _ = core.speed_map(path, work, srt or None, track)
@@ -176,6 +175,7 @@ class Api:
     # ── jobs ────────────────────────────────────────────────────────────
 
     def run(self, o):
+        import splitspeedconcatV2 as core
         args = ['-i', o['path'], '-ds', str(o['ds']), '-ss', str(o['ss']), '--audio_track', str(o['audio'])]
         cached_srt = None if o['srt'] else self._sub_cache.get((o['path'], o['sub']))
         if o['srt']:
@@ -312,6 +312,14 @@ def serve(api):
 
 
 def main():
+    if '--web' in sys.argv[1:]:
+        from . import web_server
+        argv = [a for a in sys.argv[1:] if a != '--web']
+        return web_server.main(argv)
+
+    import webview
+    from webview.dom import DOMEventHandler
+
     workdir = tempfile.mkdtemp(prefix='ssgui_')
     api = Api(workdir)
     window = webview.create_window(

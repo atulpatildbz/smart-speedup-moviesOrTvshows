@@ -15,6 +15,7 @@ gui = ["pywebview>=5"]
 
 [project.scripts]
 smart-speedup = "splitspeedconcatV2:main"
+smart-speedup-web = "speedup_gui.web_server:main"
 
 [project.gui-scripts]
 smart-speedup-gui = "speedup_gui:main"
@@ -28,3 +29,5 @@ speedup_gui = ["index.html"]
 
 [tool.setuptools.data-files]
 "share/smart-speedup" = ["fast_speedup.c"]
+"share/smart-speedup/web" = ["web/index.html", "web/worker.js", "web/subtitles.js", "web/coi-serviceworker.js", "web/manifest.json"]
+"share/smart-speedup/web/wasm" = ["web/wasm/fast_speedup_st.js", "web/wasm/fast_speedup_st.wasm", "web/wasm/fast_speedup_mt.js", "web/wasm/fast_speedup_mt.wasm"]
